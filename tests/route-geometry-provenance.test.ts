@@ -57,3 +57,19 @@ test('sanitizes immediate journey data and legacy persisted legs consistently', 
   assert.deepEqual(leg.stops, [{ id: 'lviv', name: 'Львів' }, { id: 'kyiv', name: 'Київ' }]);
   assert.deepEqual(leg.metadata.stops, leg.stops);
 });
+
+test('keeps explicit provider/feed shapes unchanged', () => {
+  assert.deepEqual(trustedRouteGeometry({ mode: 'BUS', source: 'gtfs-static',
+    metadata: { routeGeometrySource: 'gtfs_shape' }, routeGeometry: shape }), shape);
+});
+
+test('omits missing, too-short, or invalid geometry instead of inventing a route line', () => {
+  const busShape = (routeGeometry: unknown) => trustedRouteGeometry({ mode: 'BUS', source: 'gtfs-static',
+    metadata: { routeGeometrySource: 'gtfs_shape' }, routeGeometry });
+  assert.equal(busShape(undefined), null);
+  assert.equal(busShape(null), null);
+  assert.equal(busShape([]), null);
+  assert.equal(busShape([[24.02, 49.84]]), null);
+  assert.equal(busShape([[24.02, 49.84], [181, 49.85]]), null);
+  assert.equal(busShape([[24.02, 49.84], [24.03, Number.NaN]]), null);
+});

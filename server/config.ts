@@ -1,3 +1,5 @@
+import { getBuildInfo } from './buildInfo';
+
 type RuntimeEnvironment = NodeJS.ProcessEnv;
 
 const MAX_TRUSTED_PROXY_HOPS = 5;
@@ -40,24 +42,25 @@ function validateProductionOrigins(value: string): void {
   }
 }
 
-function requireHttpsUrl(environment: RuntimeEnvironment, name: string): void {
+function requireHttpsUrl(environment: RuntimeEnvironment, name: string): URL {
   const raw = requireValue(environment, name);
   let url: URL;
   try { url = new URL(raw); } catch { throw new Error(`${name} must be a valid HTTPS URL in production`); }
   if (url.protocol !== 'https:' || ['localhost', '127.0.0.1', '::1'].includes(url.hostname) || url.username || url.password) {
     throw new Error(`${name} must be a public HTTPS URL in production`);
   }
+  return url;
 }
 
 /** Fail closed on public demo geocoders that cannot sustain production autocomplete traffic. */
 function validateProductionGeocoder(environment: RuntimeEnvironment): void {
   const engine = new URL(requireValue(environment, 'GEOCODING_ENGINE_URL'));
   const reverse = new URL(requireValue(environment, 'GEOCODING_REVERSE_URL'));
-  const publicPhotonHosts = [engine.hostname, reverse.hostname].map((hostname) => hostname.toLowerCase());
+  const publicPhotonHosts = [engine.hostname, reverse.hostname].map((hostname) => hostname.replace(/\.$/, '').toLowerCase());
   if (publicPhotonHosts.some((hostname) => hostname === 'photon.komoot.io' || hostname.endsWith('.photon.komoot.io'))) {
     throw new Error('Production geocoder endpoints must not use the public Photon demo');
   }
-  if (engine.hostname.toLowerCase() === 'nominatim.openstreetmap.org') {
+  if (engine.hostname.replace(/\.$/, '').toLowerCase() === 'nominatim.openstreetmap.org') {
     throw new Error('Public Nominatim does not support place autocomplete; configure Photon or an approved geocoder');
   }
 }
@@ -85,6 +88,12 @@ function requireWalkingRoutingUrl(environment: RuntimeEnvironment, name: string)
 export function validateRuntimeConfig(environment: RuntimeEnvironment): void {
   getTrustedProxyHops(environment);
   if (environment.NODE_ENV !== 'production') return;
+
+  const build = getBuildInfo(environment);
+  if (!build.buildId || !build.commitSha || !/^[a-f0-9]{40}$/i.test(build.commitSha)
+    || !build.builtAt || build.sourceState !== 'clean') {
+    throw new Error('clean, SHA-pinned MARSHGO build metadata is required in production');
+  }
 
   const secret = requireValue(environment, 'SESSION_SECRET');
   if (Buffer.byteLength(secret, 'utf8') < 32) {
@@ -131,6 +140,10 @@ export function validateRuntimeConfig(environment: RuntimeEnvironment): void {
       const url = (rule as { url?: unknown } | null)?.url;
       if (!Array.isArray(bbox) || bbox.length !== 4 || !bbox.every((value) => typeof value === 'number' && Number.isFinite(value))) {
         throw new Error('WALKING_ROUTING_URLS entries need a numeric [minLon,minLat,maxLon,maxLat] bbox');
+      }
+      const [minLon, minLat, maxLon, maxLat] = bbox as [number, number, number, number];
+      if (minLon < -180 || maxLon > 180 || minLat < -90 || maxLat > 90 || minLon >= maxLon || minLat >= maxLat) {
+        throw new Error('WALKING_ROUTING_URLS bbox must be ordered and within WGS84 bounds');
       }
       if (typeof url !== 'string' || !url.trim()) throw new Error('WALKING_ROUTING_URLS entries need a url');
       try {

@@ -1,6 +1,5 @@
-import { createHash } from 'node:crypto';
-import { unzipSync, strFromU8 } from 'fflate';
-import { fetchBinary } from './safeFetch';
+import { strFromU8 } from 'fflate';
+import { fetchGtfsFeed } from './gtfsComponents';
 import { pointIsInsideUkraine } from './gbfs';
 import { bboxOf, type ConnectionReport } from './types';
 import { classifyLvivTransport } from './lvivTransportClassifier';
@@ -132,16 +131,15 @@ const MAX_GTFS_BYTES = 60 * 1024 * 1024;
 export async function testGtfsConnection(url: string): Promise<ConnectionReport> {
   const checks: ConnectionReport['checks'] = [];
   const started = Date.now();
-  let data: Uint8Array;
-  try { data = (await fetchBinary(url, MAX_GTFS_BYTES)).data; checks.push({ name: 'Feed accessible', ok: true, detail: `${(data.byteLength / 1024).toFixed(0)} KB` }); }
-  catch (error) { const detail = error instanceof Error ? error.message : 'unknown'; checks.push({ name: 'Feed accessible', ok: false, detail }); return { health: 'offline', checks, counts: {}, responseMs: Date.now() - started, error: detail }; }
   let files: Record<string, Uint8Array>;
+  let sourceVersion: string;
   try {
-    files = unzipSync(data, { filter: (file) => /(^|\/)(agency|stops|routes|trips|stop_times|calendar|calendar_dates|shapes)\.txt$/.test(file.name) && file.originalSize < 200 * 1024 * 1024 });
-    // Feeds sometimes nest files in a folder; flatten to base names.
-    files = Object.fromEntries(Object.entries(files).map(([name, content]) => [name.split('/').pop() as string, content]));
-    checks.push({ name: 'Valid GTFS zip', ok: true });
-  } catch { checks.push({ name: 'Valid GTFS zip', ok: false, detail: 'Not a zip archive' }); return { health: 'offline', checks, counts: {}, responseMs: Date.now() - started, error: 'Feed is not a valid GTFS zip' }; }
+    const source = await fetchGtfsFeed(url, MAX_GTFS_BYTES);
+    files = source.files;
+    sourceVersion = source.sourceVersion;
+    checks.push({ name: 'Feed accessible', ok: true, detail: `${Object.keys(files).length} GTFS tables` });
+  } catch (error) { const detail = error instanceof Error ? error.message : 'unknown'; checks.push({ name: 'Feed accessible', ok: false, detail }); return { health: 'offline', checks, counts: {}, responseMs: Date.now() - started, error: detail }; }
+  checks.push({ name: 'Valid GTFS tables', ok: true });
   const summary = summarizeGtfs(files);
   checks.push({ name: 'Required files', ok: summary.missingFiles.length === 0, detail: summary.missingFiles.length ? `missing: ${summary.missingFiles.join(', ')}` : 'all present' });
   const stopTolerance = Math.max(2, Math.floor(summary.stops * 0.02));
@@ -163,6 +161,6 @@ export async function testGtfsConnection(url: string): Promise<ConnectionReport>
       ? 'GTFS feed has no service scheduled in the next 7 days'
       : 'GTFS feed is incomplete';
   return { health: healthy ? 'healthy' : !summary.hasUpcomingService || !summary.hasValidTimezone ? 'offline' : critical ? 'degraded' : 'offline', checks, counts,
-    responseMs: Date.now() - started, sourceVersion: createHash('sha256').update(data).digest('hex'),
+    responseMs: Date.now() - started, sourceVersion,
     ...(bboxOf(summary.stopPoints) ? { bbox: bboxOf(summary.stopPoints) } : {}), ...(healthy ? {} : { error }) };
 }

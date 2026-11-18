@@ -12,10 +12,12 @@ test('GTFS timetable cache keys change when a provider feed URL or parser timezo
   const sameConfigurationKey = gtfsTimetableCacheKey(providerId, firstUrl, 'Europe/Kyiv');
   const updatedUrlKey = gtfsTimetableCacheKey(providerId, nextUrl, 'Europe/Kyiv');
   const updatedTimezoneKey = gtfsTimetableCacheKey(providerId, firstUrl, 'Europe/Warsaw');
+  const updatedProviderKey = gtfsTimetableCacheKey('provider-2', firstUrl, 'Europe/Kyiv');
 
   assert.equal(key, sameConfigurationKey);
   assert.notEqual(key, updatedUrlKey);
   assert.notEqual(key, updatedTimezoneKey);
+  assert.notEqual(key, updatedProviderKey);
   assert.equal(key.includes('first-secret'), false);
   assert.equal(updatedUrlKey.includes('second-secret'), false);
 

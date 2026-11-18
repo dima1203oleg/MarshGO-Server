@@ -1,7 +1,7 @@
 import { after, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, Server } from 'node:http';
-import { isGeocoderReady, parseNominatimSuggestions, parsePhotonSuggestions, probeGeocoder, resetGeocoderReadinessCache, reverseGeocode, suggestPlaces, GeocodingUnavailableError } from '../server/geocoding';
+import { isGeocoderReady, parseNominatimSuggestions, parsePhotonSuggestions, parsePlaceBias, probeGeocoder, resetGeocoderReadinessCache, reverseGeocode, suggestPlaces, GeocodingUnavailableError } from '../server/geocoding';
 
 describe('Nominatim-compatible place search adapter', () => {
   let server: Server | undefined;
@@ -160,6 +160,14 @@ describe('Nominatim-compatible place search adapter', () => {
     server = undefined;
   });
 
+  it('parses an optional WGS84 location bias and ignores malformed coordinates', () => {
+    assert.deepEqual(parsePlaceBias('49.794117', '24.057585'), { latitude: 49.794117, longitude: 24.057585 });
+    assert.deepEqual(parsePlaceBias('90', '-180'), { latitude: 90, longitude: -180 });
+    for (const [latitude, longitude] of [
+      [undefined, undefined], ['49', undefined], ['north', '24'], ['91', '24'], ['49', '181'], ['', '24'],
+    ]) assert.equal(parsePlaceBias(latitude, longitude), undefined);
+  });
+
   it('queries an isolated provider contract and restricts suggestions to Ukraine', async () => {
     server = createServer((request, response) => {
       const url = new URL(request.url ?? '/', 'http://localhost');
@@ -257,6 +265,26 @@ describe('Nominatim-compatible place search adapter', () => {
     process.env.GEOCODING_PROVIDER = 'nominatim';
     process.env.GEOCODING_ENGINE_URL = 'https://nominatim.openstreetmap.org/search';
     await assert.rejects(() => suggestPlaces('Стрий'), /Public Nominatim does not support place autocomplete/);
+  });
+
+  it('refuses the public Photon demo endpoint in production', async () => {
+    process.env.NODE_ENV = 'production';
+    process.env.GEOCODING_PROVIDER = 'photon';
+    process.env.GEOCODING_ENGINE_URL = 'https://photon.komoot.io/api/';
+    await assert.rejects(
+      () => suggestPlaces('Львів'),
+      (error: unknown) => error instanceof GeocodingUnavailableError && /evaluation-only/i.test(error.message),
+    );
+  });
+
+  it('refuses public Photon for production reverse geocoding before making a request', async () => {
+    process.env.NODE_ENV = 'production';
+    process.env.GEOCODING_PROVIDER = 'photon';
+    process.env.GEOCODING_REVERSE_URL = 'https://photon.komoot.io/reverse';
+    await assert.rejects(
+      () => reverseGeocode(49.84, 24.03),
+      (error: unknown) => error instanceof GeocodingUnavailableError && /evaluation-only/i.test(error.message),
+    );
   });
 
   it('asks the provider for structured addresses', async () => {

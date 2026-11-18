@@ -26,6 +26,7 @@ export function routeIntervalViolation(
   return null;
 }
 
+
 const ACTIVE_INTERVAL = `(oi.state = 'CONFIRMED' OR (oi.state = 'HELD' AND oi.expires_at > now()))`;
 
 // Occupancy is a step function that only rises at boarding ordinals, so its maximum

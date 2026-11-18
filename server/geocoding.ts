@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isPublicPhotonEvaluationEndpoint, PUBLIC_PHOTON_PRODUCTION_ERROR } from './geocodingPolicy';
 
 export type PlaceSuggestion = {
   label: string;
@@ -8,6 +9,17 @@ export type PlaceSuggestion = {
 };
 
 export type PlaceBias = { latitude: number; longitude: number };
+
+/** Parse optional query-string coordinates without letting malformed bias block place search. */
+export function parsePlaceBias(latitude: unknown, longitude: unknown): PlaceBias | undefined {
+  if (typeof latitude !== 'string' || typeof longitude !== 'string' || latitude.trim() === '' || longitude.trim() === '') return undefined;
+  const parsedLatitude = Number(latitude);
+  const parsedLongitude = Number(longitude);
+  if (!Number.isFinite(parsedLatitude) || Math.abs(parsedLatitude) > 90
+    || !Number.isFinite(parsedLongitude) || Math.abs(parsedLongitude) > 180) return undefined;
+  return { latitude: parsedLatitude, longitude: parsedLongitude };
+}
+
 
 export class GeocodingUnavailableError extends Error {
   constructor(message = 'Geocoding service is not configured') { super(message); }
@@ -167,6 +179,9 @@ async function reverseGeocodeUncached(latitude: number, longitude: number): Prom
   let url: URL;
   try { url = new URL(endpoint); }
   catch { throw new GeocodingUnavailableError('Reverse geocoder endpoint is invalid'); }
+  if (process.env.NODE_ENV === 'production' && isPublicPhotonEvaluationEndpoint(url)) {
+    throw new GeocodingUnavailableError(PUBLIC_PHOTON_PRODUCTION_ERROR);
+  }
   if (url.protocol !== 'https:' && process.env.NODE_ENV === 'production') {
     throw new GeocodingUnavailableError('Production geocoder must use HTTPS');
   }
@@ -206,6 +221,9 @@ export async function suggestPlaces(query: string, bias?: PlaceBias): Promise<Pl
   catch { throw new GeocodingUnavailableError('Geocoder endpoint is invalid'); }
   const photon = process.env.GEOCODING_PROVIDER === 'photon';
   const forwardLocationBias = process.env.GEOCODING_FORWARD_LOCATION_BIAS === 'true';
+  if (process.env.NODE_ENV === 'production' && isPublicPhotonEvaluationEndpoint(url)) {
+    throw new GeocodingUnavailableError(PUBLIC_PHOTON_PRODUCTION_ERROR);
+  }
   if (!photon && url.hostname === 'nominatim.openstreetmap.org') {
     throw new GeocodingUnavailableError('Public Nominatim does not support place autocomplete; configure Photon or an approved geocoder');
   }
