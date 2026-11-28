@@ -57,13 +57,11 @@ function dateStringAfter(date: string, days: number): string {
   return `${value.getUTCFullYear()}${String(value.getUTCMonth() + 1).padStart(2, '0')}${String(value.getUTCDate()).padStart(2, '0')}`;
 }
 
-function hasUpcomingService(files: Record<string, Uint8Array>, now: Date, days = 7): boolean {
+function hasUpcomingService(files: Record<string, Uint8Array>, timezone: string, now: Date, days = 7): boolean {
   const text = (name: string) => (files[name] ? strFromU8(files[name]) : '');
-  const agencies = table(text('agency.txt'));
   const calendars = table(text('calendar.txt'));
   const exceptions = table(text('calendar_dates.txt'));
   const trips = table(text('trips.txt'));
-  const timezone = agencies[0]?.agency_timezone?.trim() ?? '';
   if (!isValidTimezone(timezone)) return false;
   let formatter: Intl.DateTimeFormat;
   try {
@@ -113,6 +111,7 @@ export function summarizeGtfs(files: Record<string, Uint8Array>, now = new Date(
   // single-agency feeds, and the planner then falls back to Europe/Kyiv when
   // every stop is inside Ukraine. The probe must not be stricter than routing.
   const timezoneFallback = agencyRows.length === 0 && stopPoints.length > 0 && stopPoints.every((point) => pointIsInsideUkraine(point));
+  const timezone = agencyTimezone || (timezoneFallback ? 'Europe/Kyiv' : '');
   const routeTypes: Record<string, number> = {};
   for (const route of routes) { const label = routeTypeLabel(Number(route.route_type), `${route.route_short_name ?? ''} ${route.route_long_name ?? ''} ${route.route_desc ?? ''}`); routeTypes[label] = (routeTypes[label] ?? 0) + 1; }
   const stopTimeText = text('stop_times.txt');
@@ -121,8 +120,8 @@ export function summarizeGtfs(files: Record<string, Uint8Array>, now = new Date(
     trips: Math.max(0, text('trips.txt').split(/\r?\n/).filter(Boolean).length - 1),
     stopTimeRows: Math.max(0, stopTimeText.split('\n').filter((line) => line.length > 1).length - 1),
     badStops, routeTypes, hasCalendar: Boolean(files['calendar.txt'] || files['calendar_dates.txt']),
-    hasValidTimezone: isValidTimezone(agencyTimezone) || timezoneFallback,
-    hasUpcomingService: hasUpcomingService(files, now), hasShapes: Boolean(files['shapes.txt']), missingFiles,
+    hasValidTimezone: isValidTimezone(timezone),
+    hasUpcomingService: hasUpcomingService(files, timezone, now), hasShapes: Boolean(files['shapes.txt']), missingFiles,
   };
 }
 
