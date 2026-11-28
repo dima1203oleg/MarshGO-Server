@@ -131,6 +131,8 @@ describe('GTFS parsing', () => {
     assert.equal(routeTypeLabel(3, 'Тр22'), 'trolleybus');
     assert.equal(routeTypeLabel(3, 'Тр. 32'), 'trolleybus');
     assert.equal(routeTypeLabel(3, 'Тролейбус № 33'), 'trolleybus');
+    assert.equal(routeTypeLabel(3, 'Trolleybus route 33'), 'trolleybus');
+    assert.equal(routeTypeLabel(3, 'Тр. 33'), 'trolleybus');
     assert.equal(routeTypeLabel(3, 'Маршрут № 5'), 'bus');
     assert.equal(routeTypeLabel(2, 'Київська міська електричка'), 'city_train');
     assert.equal(routeTypeLabel(0, 'Фунікулер'), 'funicular');

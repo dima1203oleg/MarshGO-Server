@@ -184,7 +184,6 @@ export async function composeKyivMultimodalChains(input: MultimodalChainInput): 
       const segArrival = new Date(currentDeparture.getTime() + seg.durationSeconds * 1000);
       const segStations = [seg.originStation, ...(seg.intermediateStations ?? []), seg.destinationStation];
       const segStops = segStations.map(s => ({ id: s.id, name: s.name, coordinates: s.coordinates }));
-      const segCoords = segStations.map(s => s.coordinates);
 
       legs.push({
         ordinal: ordinal++,
@@ -207,7 +206,6 @@ export async function composeKyivMultimodalChains(input: MultimodalChainInput): 
         state: 'SUGGESTED',
         source: 'kyiv-open-data',
         stops: segStops,
-        routeGeometry: segCoords,
         metadata: {
           transportType: seg.transportType,
           intermediateStopsCount: seg.intermediateStations.length,

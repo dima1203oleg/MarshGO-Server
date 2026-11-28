@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { canEnableCommercialProvider, commercialUseFromLicense } from '../server/mobility/licensePolicy';
+import { canEnableCommercialProvider, commercialUseFromLicense, hasVerifiedCommercialFeedRights } from '../server/mobility/licensePolicy';
 import { ukraineCatalog } from '../server/mobility/ukraineCatalog';
 
 test('only recognized licenses or explicit permission establish commercial reuse', () => {
@@ -22,7 +22,7 @@ test('provider activation fails closed unless the source explicitly allows comme
 });
 
 test('Stryi municipal GTFS records its official CC BY attribution and remains schedule-only', () => {
-  const stryi = ukraineCatalog.find((entry) => entry.sourceRef.includes('mdb:ua-stryi-gtfs-2932'));
+  const stryi = ukraineCatalog.find((entry) => entry.feedUrl === 'https://track.ua-gis.com/gtfs/stryi/static.zip');
 
   assert.ok(stryi);
   assert.equal(stryi.access, 'open');
@@ -42,4 +42,13 @@ test('Kyivpastrans GTFS uses the verified HTTPS mirror and only claims publisher
   assert.match(kyiv.sourceRef, /data\.kyivcity\.gov\.ua\/dataset\/rozklad-rukhu-miskoho-elektrychnoho-ta-avtomobilnoho-transportu-dep-transport/);
   assert.match(kyiv.coverage, /bus\/tram\/trolleybus/i);
   assert.match(kyiv.coverage, /Does not provide metro schedules, live vehicle positions, fares or booking/i);
+});
+
+test('provider feeds require verified commercial reuse rights before enablement', () => {
+  assert.equal(hasVerifiedCommercialFeedRights('CC BY 4.0'), true);
+  assert.equal(hasVerifiedCommercialFeedRights('Creative Commons Attribution'), true);
+  assert.equal(hasVerifiedCommercialFeedRights('OwnNet Source License 1.1'), false);
+  assert.equal(hasVerifiedCommercialFeedRights('OwnNet Source License 1.1 (commercial use permitted; mdb-3615)'), false);
+  assert.equal(hasVerifiedCommercialFeedRights('terms linked but not inspected'), false);
+  assert.equal(hasVerifiedCommercialFeedRights(null), false);
 });

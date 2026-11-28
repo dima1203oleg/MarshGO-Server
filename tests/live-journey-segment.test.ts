@@ -60,10 +60,10 @@ function network(): TransportNetwork {
   return {
     stops: [], bbox: [24, 49, 24.01, 49.01],
     routes: [
-      { id: `${routeId}|0`, name: '55', type: 'marshrutka', direction: 'A → B', directionId: '0', geometrySource: 'gtfs_shape', stopCount: 5, coordinates },
-      { id: `${routeId}|1`, name: '55', type: 'marshrutka', direction: 'B → A', directionId: '1', geometrySource: 'gtfs_shape', stopCount: 5, coordinates: [...coordinates].reverse() },
-      { id: `${routeId}|2`, name: '55', type: 'marshrutka', direction: 'estimated', directionId: '2', geometrySource: 'stop_sequence', stopCount: 2, coordinates },
-      { id: 'route-550|0', name: '550', type: 'marshrutka', direction: 'other route', directionId: '0', geometrySource: 'gtfs_shape', stopCount: 2, coordinates },
+      { id: `${routeId}|0`, routeId, name: '55', type: 'marshrutka', direction: 'A → B', directionId: '0', geometrySource: 'gtfs_shape', stopCount: 5, coordinates },
+      { id: `${routeId}|1`, routeId, name: '55', type: 'marshrutka', direction: 'B → A', directionId: '1', geometrySource: 'gtfs_shape', stopCount: 5, coordinates: [...coordinates].reverse() },
+      { id: `${routeId}|2`, routeId, name: '55', type: 'marshrutka', direction: 'estimated', directionId: '2', geometrySource: 'stop_sequence', stopCount: 2, coordinates },
+      { id: 'route-550|0', routeId: 'route-550', name: '550', type: 'marshrutka', direction: 'other route', directionId: '0', geometrySource: 'gtfs_shape', stopCount: 2, coordinates },
     ],
   };
 }
@@ -138,6 +138,18 @@ describe('live journey segment assembly', () => {
     assert.equal(result.vehiclePositionStatus, 'UNAVAILABLE');
     assert.equal(result.vehicle, undefined);
     assert.equal(result.vehicles.length, 1, 'the real vehicle may remain visible on the route overlay');
+  });
+
+  it('does not label a segment live when its only route vehicle positions are stale', () => {
+    const result = buildLiveJourneySegment(leg, {
+      vehicles: [vehicle('stale-only', 'trip-selected', 1, { timestamp: new Date(now - 90_001) })],
+      network: network(), timetable: feed(),
+    }, now);
+
+    assert.equal(result.status, 'SCHEDULED');
+    assert.equal(result.vehiclePositionStatus, 'UNAVAILABLE');
+    assert.deepEqual(result.vehicles, []);
+    assert.deepEqual(result.lineRoutes.map(({ directionId }) => directionId), ['0', '1']);
   });
 
   it('uses provenance-marked official route geometry as scheduled context without inventing live vehicles', () => {

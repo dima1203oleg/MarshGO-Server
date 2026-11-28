@@ -39,9 +39,15 @@ export async function fetchOsrmRoute(points: [number, number][], base: string | 
   if (!base) throw new RoutingUnavailableError();
   let url: URL;
   try {
-    const normalizedBase = base.endsWith('/') ? base : `${base}/`;
-    const path = points.map(([longitude, latitude]) => `${longitude},${latitude}`).join(';');
-    url = new URL(`${path}?overview=full&geometries=geojson&steps=true`, normalizedBase);
+    url = new URL(base);
+    if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password || url.search || url.hash) {
+      throw new Error('Invalid routing endpoint');
+    }
+    const path = points.map(([longitude, latitude]) =>
+      `${encodeURIComponent(String(longitude))},${encodeURIComponent(String(latitude))}`,
+    ).join(';');
+    url.pathname = `${url.pathname.replace(/\/+$/, '')}/${path}`;
+    url.search = 'overview=full&geometries=geojson&steps=true';
   } catch { throw new RoutingUnavailableError('Routing endpoint is invalid'); }
 
   const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), headers: { accept: 'application/json', 'user-agent': 'MARSHGO/1.0 (road routing)' } }).catch((error: unknown) => { throw new RoutingUnavailableError('Road routing request failed', error instanceof Error && error.name === 'TimeoutError' ? 'ROUTING_TIMEOUT' : 'ROUTING_PROVIDER_UNAVAILABLE'); });

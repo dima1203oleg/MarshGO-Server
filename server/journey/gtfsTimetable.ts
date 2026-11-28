@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { unzipSync, strFromU8 } from 'fflate';
-import { fetchBinary } from '../mobility/safeFetch';
+import { strFromU8 } from 'fflate';
+import { fetchGtfsFeed } from '../mobility/gtfsComponents';
 import { parseCsvLine, routeTypeLabel } from '../mobility/gtfs';
 import { classifyLvivTransport, type LvivTransportClassification } from '../mobility/lvivTransportClassifier';
 import { pointIsInsideUkraine } from '../mobility/gbfs';
@@ -32,7 +32,7 @@ const MERGED_FEED_CACHE_TTL_MS = 60_000;
 const MAX_MERGED_FEED_CACHE_ENTRIES = 2;
 const MAX_DIRECT_STOPS_PER_SIDE = 20;
 const MAX_NEAREST_STOPS_PER_SIDE = 20;
-const MAX_STOPS_PER_SIDE = 56;
+const MAX_ROUTE_PATTERN_CANDIDATE_STOPS = 300;
 const MAX_STOPS_PER_ROUTE_PATTERN = 8;
 const EARTH_RADIUS_M = 6_371_000;
 const MAX_ROUTE_GEOMETRY_POINTS = 500;
@@ -65,6 +65,13 @@ export const DEFAULT_MAX_ACCESS_WALKING_METERS = 900;
 export const DEFAULT_MAX_EGRESS_WALKING_METERS = 1000;
 export const DEFAULT_MAX_TRANSFER_WALKING_METERS = 400;
 /**
+ * Upper bound for an endpoint stop-reach radius. Intercity searches need a reach
+ * wide enough to admit an oblast centre's railway station (Zaporizhzhia 9.1 km,
+ * Vinnytsia 6.4 km); the wider bound is never applied to city searches, which use
+ * the 900 m/1 km defaults.
+ */
+export const MAX_STOP_REACH_RADIUS_METERS = 15_000;
+/**
  * Ceiling for widening a stop-reach radius from the `maxWalkingMeters` request preference.
  * Measured on the Lviv feed (2026-11-02): missed pins sit 1.2-1.3 km from the nearest stop,
  * while a radius beyond 2 km admits most of the city as candidates without unlocking them.
@@ -79,6 +86,8 @@ export function effectiveWalkingReachMeters(baseMeters: number, maxWalkingMeters
 }
 const MINIMUM_INTERCITY_TRANSFER_BUFFER_SECONDS = 600;
 const MINIMUM_SUBURBAN_TRANSFER_BUFFER_SECONDS = 300;
+const MAX_EGRESS_SPILL_SECONDS = 4 * 60 * 60;
+const MAX_INTERCHANGE_RIDE_SECONDS = 12 * 60 * 60;
 const MAX_IMPLICIT_INTERMODAL_STATION_WALK_METERS = 150;
 const isNamedRailwayStation = (name: string) => /(?:залізничн\p{L}*|вокзал\p{L}*|двірцев\p{L}*|пасажирськ\p{L}*|підзамч\p{L}*|дарниц\p{L}*|автовокзал\p{L}*|автостанці\p{L}*|\bас[- ]?\d+\b|railway station|train station|bus station|bus terminal)/u.test(
   name.normalize('NFKC').toLocaleLowerCase('uk-UA').replace(/[^\p{L}\p{N}]+/gu, ' ').trim(),
@@ -98,10 +107,25 @@ export function maximumGtfsWaitWithinJourney(maximumJourneySeconds: number,
   return Math.min(maximumJourneySeconds, configuredMaximumWaitSeconds);
 }
 
+export interface GtfsStopTime {
+  stopId: string;
+  sequence: number;
+  arrivalSeconds: number;
+  departureSeconds: number;
+  pickupType: number;
+  dropOffType: number;
+  sourceStopId?: string;
+  sourceParentStationId?: string;
+  sourceStopName?: string;
+  sourceStopCoordinates?: [number, number];
+  sourceZoneId?: string;
+  interpolated?: true;
+}
+
 export interface GtfsTimetableFeed {
   fetchedAt: Date;
   timezone: string;
-  /** SHA-256 of the exact static archive bytes parsed by this worker. */
+  /** SHA-256 of the exact ZIP archive bytes, or the normalized component-table bundle, parsed by this worker. */
   staticFeedSha256?: string;
   routes: Map<string, { name: string; mode: TransitJourneyMode; transportType: GtfsTransportType; sourceRouteType?: number;
     classification?: LvivTransportClassification; agencyId?: string; scheduleSemantics?: 'published_departures' | 'frequency_estimate' }>;
@@ -109,7 +133,7 @@ export interface GtfsTimetableFeed {
   trips: Map<string, { routeId: string; serviceId: string; headsign: string; shapeId?: string; directionId?: string }>;
   /** Actual GTFS shape coordinates, keyed by the feed's shape_id. */
   shapes?: Map<string, Array<[number, number]>>;
-  stopTimes: Map<string, Array<{ stopId: string; sequence: number; arrivalSeconds: number; departureSeconds: number; pickupType: number; dropOffType: number; sourceStopId?: string; sourceParentStationId?: string; sourceStopName?: string; sourceStopCoordinates?: [number, number]; sourceZoneId?: string }>>;
+  stopTimes: Map<string, GtfsStopTime[]>;
   stopTimesByStop: Map<string, Array<{ tripId: string; index: number }>>;
   transfers?: GtfsTransferRule[];
   pathways?: GtfsPathway[];
@@ -190,7 +214,7 @@ export interface GtfsDirectJourney {
   /** Metres ridden, summed along that shape; absent when the feed has no usable shape. */
   shapeDistanceMeters?: number;
   /** Timed stop calls copied from this exact GTFS trip segment. */
-  stops?: Array<{ id: string; name: string; coordinates: [number, number]; arrivalAt: string; departureAt: string; pickupType: number; dropOffType: number; skipped?: boolean }>;
+  stops?: Array<{ id: string; name: string; coordinates: [number, number]; arrivalAt: string; departureAt: string; pickupType: number; dropOffType: number; skipped?: boolean; timeApproximate?: true }>;
   realtimeUpdatedAt?: Date;
   originZoneId?: string;
   destinationZoneId?: string;
@@ -991,19 +1015,21 @@ export function parseGtfsTimetable(files: Record<string, Uint8Array>, fetchedAt 
     points.sort((a, b) => a.sequence - b.sequence).map(({ coordinates }) => coordinates),
   ]));
 
-  const stopTimes: GtfsTimetableFeed['stopTimes'] = new Map();
+  type PendingStopTime = Omit<GtfsStopTime, 'arrivalSeconds' | 'departureSeconds' | 'interpolated'> & {
+    arrivalSeconds: number | null;
+    departureSeconds: number | null;
+  };
+  const pendingStopTimes = new Map<string, PendingStopTime[]>();
   for (const row of csvRows(text('stop_times.txt'))) {
     if (!trips.has(row.trip_id) || !stops.has(row.stop_id)) continue;
     const declaredArrival = gtfsTime(row.arrival_time), declaredDeparture = gtfsTime(row.departure_time);
     // GTFS leaves arrival_time off the first stop and departure_time off the last,
-    // and Dozor feeds also omit departure_time at pass-through stops. Requiring
-    // both silently dropped 90 % of those stop calls, so most stops were
-    // unroutable and legs reported only the board/alight pair. Treat the missing
-    // side as the same time point instead of discarding the stop.
-    if (declaredArrival === null && declaredDeparture === null) continue;
-    const arrivalSeconds = declaredArrival ?? declaredDeparture as number;
-    const departureSeconds = declaredDeparture ?? declaredArrival as number;
-    const list = stopTimes.get(row.trip_id) ?? [];
+    // and Dozor feeds also omit departure_time at pass-through stops. Treat the
+    // missing side as the same time point instead of discarding the stop.
+    if (declaredArrival === null && declaredDeparture === null && row.timepoint?.trim() !== '0') continue;
+    const arrivalSeconds = declaredArrival ?? declaredDeparture;
+    const departureSeconds = declaredDeparture ?? declaredArrival;
+    const list = pendingStopTimes.get(row.trip_id) ?? [];
     const sourceStop = stops.get(row.stop_id);
     list.push({ stopId: row.stop_id, sourceStopId: row.stop_id,
       ...(sourceStop?.parentStation ? { sourceParentStationId: sourceStop.parentStation } : {}),
@@ -1011,9 +1037,48 @@ export function parseGtfsTimetable(files: Record<string, Uint8Array>, fetchedAt 
       pickupType: integer(row.pickup_type), dropOffType: integer(row.drop_off_type),
       ...(sourceStop ? { sourceStopName: sourceStop.name, sourceStopCoordinates: [sourceStop.lon, sourceStop.lat] as [number, number],
         ...(sourceStop.zoneId ? { sourceZoneId: sourceStop.zoneId } : {}) } : {}) });
-    stopTimes.set(row.trip_id, list);
+    pendingStopTimes.set(row.trip_id, list);
   }
-  for (const list of stopTimes.values()) list.sort((a, b) => a.sequence - b.sequence);
+  const stopTimes: GtfsTimetableFeed['stopTimes'] = new Map();
+  // A timepoint=0 call without published times is usable only when both neighbors bound it.
+  for (const [tripId, list] of pendingStopTimes) {
+    list.sort((a, b) => a.sequence - b.sequence);
+    const nextAnchors = new Int32Array(list.length);
+    let nextAnchor = -1;
+    for (let index = list.length - 1; index >= 0; index--) {
+      nextAnchors[index] = nextAnchor;
+      const call = list[index]!;
+      if (call.arrivalSeconds !== null && call.departureSeconds !== null) nextAnchor = index;
+    }
+    const completed: GtfsStopTime[] = [];
+    let previousAnchor = -1;
+    for (let index = 0; index < list.length; index++) {
+      const call = list[index]!;
+      const { arrivalSeconds, departureSeconds, ...source } = call;
+      if (arrivalSeconds !== null && departureSeconds !== null) {
+        completed.push({ ...source, arrivalSeconds, departureSeconds });
+        previousAnchor = index;
+        continue;
+      }
+      const before = previousAnchor >= 0 ? list[previousAnchor] : undefined;
+      const afterIndex = nextAnchors[index]!;
+      const after = afterIndex >= 0 ? list[afterIndex] : undefined;
+      if (!before || !after) continue;
+      const beforeArrival = before.arrivalSeconds ?? before.departureSeconds;
+      const beforeDeparture = before.departureSeconds ?? before.arrivalSeconds;
+      const afterArrival = after.arrivalSeconds ?? after.departureSeconds;
+      const afterDeparture = after.departureSeconds ?? after.arrivalSeconds;
+      if (beforeArrival === null || beforeDeparture === null || afterArrival === null || afterDeparture === null
+        || afterArrival < beforeArrival || afterDeparture < beforeDeparture) continue;
+      const ratio = (index - previousAnchor) / (afterIndex - previousAnchor);
+      completed.push({ ...source,
+        arrivalSeconds: Math.round(beforeArrival + (afterArrival - beforeArrival) * ratio),
+        departureSeconds: Math.round(beforeDeparture + (afterDeparture - beforeDeparture) * ratio),
+        interpolated: true,
+      });
+    }
+    if (completed.length > 0) stopTimes.set(tripId, completed);
+  }
   for (const [tripId, trip] of trips) {
     if (!trip.headsign) {
       const list = stopTimes.get(tripId);
@@ -1479,6 +1544,7 @@ export function gtfsFeedContentFingerprint(feed: GtfsTimetableFeed): string {
       schedule = fingerprintNumber(schedule, time.sequence);
       schedule = fingerprintNumber(schedule, time.arrivalSeconds);
       schedule = fingerprintNumber(schedule, time.departureSeconds);
+      schedule = fingerprintNumber(schedule, time.interpolated ? 1 : 0);
       schedule = fingerprintNumber(schedule, time.pickupType);
       schedule = fingerprintNumber(schedule, time.dropOffType);
       schedule = fingerprintNumber(schedule, (time.sourceStopCoordinates?.[0] ?? 0) * 100_000 | 0);
@@ -2015,17 +2081,19 @@ export function visitTripInstanceLegs(
         isQueryDestination, isLongPair && !isQueryDestination
           && options.retainLongTransferPair?.(from.stopId, to.stopId) === true)) {
         const omittedArrivalAt = toEvent.scheduledArrivalAt;
-        if (toEvent.canAlight && to.arrivalSeconds >= from.departureSeconds
-          && omittedArrivalAt && omittedArrivalAt >= departureAt && omittedArrivalAt <= options.journeyEnd
+        if (toEvent.canAlight && to.arrivalSeconds > from.departureSeconds
+          && toEvent.arrivalAt && toEvent.arrivalAt > departureAt
+          && omittedArrivalAt && omittedArrivalAt > departureAt && omittedArrivalAt <= options.journeyEnd
           && omittedArrivalAt.getTime() - departureAt.getTime() <= 12 * 60 * 60_000) {
           onOmittedBeyondWindow?.();
         }
         continue;
       }
-      if (!toEvent.canAlight || to.arrivalSeconds < from.departureSeconds
+      if (!toEvent.canAlight || to.arrivalSeconds <= from.departureSeconds
         || !toEvent.scheduledArrivalAt || !toEvent.arrivalAt
-        || toEvent.arrivalAt < departureAt || toEvent.arrivalAt > options.journeyEnd
-        || toEvent.arrivalAt.getTime() - departureAt.getTime() > 12 * 60 * 60_000
+        || toEvent.arrivalAt <= departureAt || toEvent.arrivalAt > options.journeyEnd
+        || (toEvent.arrivalAt.getTime() - departureAt.getTime() > MAX_INTERCHANGE_RIDE_SECONDS * 1000
+          && !isQueryDestination)
         || !options.canBelongToDirectOnlyJourney(from.stopId, to.stopId)) continue;
       onLeg(fromCursor, toCursor, fromEvent, toEvent);
     }
@@ -2064,17 +2132,19 @@ export function* materializeTripInstanceLegs(
         isQueryDestination, isLongPair && !isQueryDestination
           && options.retainLongTransferPair?.(from.stopId, to.stopId) === true)) {
         const omittedArrivalAt = toEvent.scheduledArrivalAt;
-        if (toEvent.canAlight && to.arrivalSeconds >= from.departureSeconds
-          && omittedArrivalAt && omittedArrivalAt >= departureAt && omittedArrivalAt <= options.journeyEnd
+        if (toEvent.canAlight && to.arrivalSeconds > from.departureSeconds
+          && toEvent.arrivalAt && toEvent.arrivalAt > departureAt
+          && omittedArrivalAt && omittedArrivalAt > departureAt && omittedArrivalAt <= options.journeyEnd
           && omittedArrivalAt.getTime() - departureAt.getTime() <= 12 * 60 * 60_000) {
           yield { kind: 'omitted-beyond-window' };
         }
         continue;
       }
-      if (!toEvent.canAlight || to.arrivalSeconds < from.departureSeconds
+      if (!toEvent.canAlight || to.arrivalSeconds <= from.departureSeconds
         || !toEvent.scheduledArrivalAt || !toEvent.arrivalAt
-        || toEvent.arrivalAt < departureAt || toEvent.arrivalAt > options.journeyEnd
-        || toEvent.arrivalAt.getTime() - departureAt.getTime() > 12 * 60 * 60_000
+        || toEvent.arrivalAt <= departureAt || toEvent.arrivalAt > options.journeyEnd
+        || (toEvent.arrivalAt.getTime() - departureAt.getTime() > MAX_INTERCHANGE_RIDE_SECONDS * 1000
+          && !isQueryDestination)
         || !options.canBelongToDirectOnlyJourney(from.stopId, to.stopId)) continue;
       yield { kind: 'leg', fromCursor, toCursor, fromEvent, toEvent };
     }
@@ -2094,7 +2164,8 @@ function stopCallsForTrip(feed: GtfsTimetableFeed, tripId: string, fromIndex: nu
       coordinates: call.sourceStopCoordinates ?? [stop.lon, stop.lat] as [number, number],
       arrivalAt: arrivalAt.toISOString(), departureAt: departureAt.toISOString(),
       pickupType: datedStop?.skipped ? 1 : call.pickupType, dropOffType: datedStop?.skipped ? 1 : call.dropOffType,
-      ...(datedStop?.skipped ? { skipped: true } : {}) }];
+      ...(datedStop?.skipped ? { skipped: true } : {}),
+      ...(call.interpolated ? { timeApproximate: true as const } : {}) }];
   });
 }
 
@@ -2171,14 +2242,14 @@ export function applyGtfsRealtimeOverlay(
   feed: GtfsTimetableFeed,
   segments: readonly GtfsDirectJourney[],
   shapeIndexes: readonly GtfsCandidateShapeIndex[],
-  bounds: { earliestDeparture: Date; journeyEnd: Date },
+  bounds: { earliestDeparture: Date; journeyEnd: Date; destinationStopIds?: ReadonlySet<string> },
 ): { segments: GtfsDirectJourney[]; shapeIndexes: GtfsCandidateShapeIndex[]; counts: GtfsRealtimeOverlayCounts } {
   const counts: GtfsRealtimeOverlayCounts = { cancellations: 0, skips: 0, delays: 0, outOfWindow: 0, unattributable: 0 };
   const updates = feed.realtimeTripUpdates;
   if (!updates || updates.size === 0) return { segments: [...segments], shapeIndexes: [...shapeIndexes], counts };
   const earliestMs = bounds.earliestDeparture.getTime();
   const journeyEndMs = bounds.journeyEnd.getTime();
-  const maximumRideMs = 12 * 60 * 60_000;
+  const maximumRideMs = MAX_INTERCHANGE_RIDE_SECONDS * 1000;
   type DatedInstance = { stops: DatedTripStop[]; update: GtfsRealtimeTripUpdate; updatedPrefix: Int32Array };
   const datedInstances = new Map<string, DatedInstance | null>();
   const datedInstance = (tripId: string, serviceDate: string): DatedInstance | null => {
@@ -2234,7 +2305,8 @@ export function applyGtfsRealtimeOverlay(
     const arrivalAt = toStop.arrivalAt;
     if (departureAt.getTime() < earliestMs || departureAt.getTime() > journeyEndMs
       || arrivalAt.getTime() < departureAt.getTime() || arrivalAt.getTime() > journeyEndMs
-      || arrivalAt.getTime() - departureAt.getTime() > maximumRideMs) {
+      || (arrivalAt.getTime() - departureAt.getTime() > maximumRideMs
+        && !bounds.destinationStopIds?.has(segment.destinationStop.id))) {
       counts.outOfWindow++;
       continue;
     }
@@ -2407,9 +2479,9 @@ export function findDirectGtfsJourneys(feed: GtfsTimetableFeed, input: SearchInp
         for (let toIndex = fromIndex + 1; toIndex < stops.length; toIndex++) {
           const to = stops[toIndex];
           const destinationMatch = destinationById.get(to.stopId);
-          if (!destinationMatch || to.dropOffType !== 0 || to.arrivalSeconds < from.departureSeconds) continue;
+          if (!destinationMatch || to.dropOffType !== 0 || to.arrivalSeconds <= from.departureSeconds) continue;
           const arrivalAt = serviceTimeToUtc(serviceDate, to.arrivalSeconds);
-          if (!arrivalAt || arrivalAt < departureAt) continue;
+          if (!arrivalAt || arrivalAt <= departureAt) continue;
           const coordinates = to.sourceStopCoordinates ?? [destinationMatch.stop.lon, destinationMatch.stop.lat] as [number, number];
           const distance = distanceMeters(input.destination, coordinates);
           if (!selectedDestination || distance < selectedDestination.distance
@@ -2531,8 +2603,8 @@ function findGtfsItinerariesAtWalkingReachWithStats(
     || !Number.isInteger(maximumTransfers) || maximumTransfers < 0 || maximumTransfers > MAX_GTFS_TRANSFERS
     || !Number.isInteger(minimumTransferBufferSeconds) || minimumTransferBufferSeconds < 0 || minimumTransferBufferSeconds > 7200
     || !Number.isInteger(maximumWaitSeconds) || maximumWaitSeconds < 0 || maximumWaitSeconds > maximumJourneySeconds
-    || !Number.isFinite(accessRadius) || accessRadius < 100 || accessRadius > 10_000
-    || !Number.isFinite(egressRadius) || egressRadius < 100 || egressRadius > 10_000
+    || !Number.isFinite(accessRadius) || accessRadius < 100 || accessRadius > MAX_STOP_REACH_RADIUS_METERS
+    || !Number.isFinite(egressRadius) || egressRadius < 100 || egressRadius > MAX_STOP_REACH_RADIUS_METERS
     || !Number.isFinite(transferRadius) || transferRadius < 0 || transferRadius > 10_000
     || (input.maximumTotalWalkingMeters !== undefined
       && (!Number.isInteger(input.maximumTotalWalkingMeters) || input.maximumTotalWalkingMeters < 0 || input.maximumTotalWalkingMeters > 100_000))
@@ -2638,12 +2710,13 @@ function findGtfsItinerariesAtWalkingReachWithStats(
       }
     }
 
-    for (const item of ranked) {
+    const routePatternWindow = Math.min(ranked.length, MAX_ROUTE_PATTERN_CANDIDATE_STOPS);
+    for (let index = 0; index < routePatternWindow; index += 1) {
+      const item = ranked[index]!;
       if (selected.has(item.stop.id)) continue;
       const addsRoutePatternCoverage = [...routePatternsAtStop(item.stop.id)]
         .some((pattern) => (selectedByRoutePattern.get(pattern) ?? 0) < MAX_STOPS_PER_ROUTE_PATTERN);
       if (!addsRoutePatternCoverage) continue;
-      if (selected.size >= MAX_STOPS_PER_SIDE) { stopSelectionTruncated = true; break; }
       addSelected(item);
     }
     // An omitted stop can change access time, departure choice, or transfer
@@ -2744,6 +2817,27 @@ function findGtfsItinerariesAtWalkingReachWithStats(
     // endpoint. Keep the urban graph around endpoints and actual rail/intercity
     // bus stops, while national feeds continue to use the full route corridor.
     const intercitySearch = routeDistance > 30_000;
+    // National long-distance feeds (railways, intercity coaches) are sparse by
+    // construction, while their useful transfer stations frequently sit far
+    // outside the origin-destination corridor band. Rivne has no direct train to
+    // Lviv at all: every real itinerary changes in Kyiv, which the band excludes.
+    // Admit the complete stop set of national providers so genuine detour
+    // itineraries stay discoverable. Dense city feeds keep the corridor bound
+    // that protects memory.
+    const nationalFeedStopIds = new Set<string>();
+    if (intercitySearch) {
+      for (const [stopId, entries] of feed.stopTimesByStop) {
+        for (const entry of entries) {
+          const trip = feed.trips.get(entry.tripId);
+          if (trip && feed.providersByRoute?.get(trip.routeId)?.city === 'Україна') {
+            nationalFeedStopIds.add(stopId);
+            break;
+          }
+        }
+      }
+    }
+    const nationalEligibleStops = nationalFeedStopIds.size
+      ? new Set([...corridorStops, ...nationalFeedStopIds]) : corridorStops;
     const localCityCatchmentStops = new Set<string>([
       ...originStops.map(({ stop }) => stop.id),
       ...destinationStops.map(({ stop }) => stop.id),
@@ -2836,6 +2930,7 @@ function findGtfsItinerariesAtWalkingReachWithStats(
     const routesByStop = new Map<string, Set<string>>();
     const routesByParentStation = new Map<string, Set<string>>();
     const interchangeStopIds = new Set<string>([...originStopIds, ...destinationStopIds]);
+    for (const stopId of nationalFeedStopIds) interchangeStopIds.add(stopId);
     for (const [stopId, entries] of feed.stopTimesByStop) {
       const routeIds = new Set<string>();
       const stop = feed.stops.get(stopId);
@@ -2910,13 +3005,14 @@ function findGtfsItinerariesAtWalkingReachWithStats(
     const segmentsByRoute = new Map<string, RetainedGtfsTrip[]>();
     const retainedSegmentCountByRoute = new Map<string, number>();
     const overflowSegmentsByRoute = new Map<string, BoundedBestK<RetainedGtfsSegment>>();
-    const candidateStopCountByRoute = new Map<string, number>();
+    const candidateStopCallCountByRoute = new Map<string, number>();
     const tripGroupsOfferedByRetentionTier = debugEnabled ? [0, 0, 0, 0, 0] : undefined;
     const tripSegmentsOfferedByRetentionTier = debugEnabled ? [0, 0, 0, 0, 0] : undefined;
     let tripInstanceSegmentCandidatesGenerated = 0;
     let tripInstanceSegmentCandidatesRetained = 0;
     for (const [stopId, routeIds] of routesByStop) {
       if (!interchangeStopIds.has(stopId)) continue;
+      const stopEntries = feed.stopTimesByStop.get(stopId) ?? [];
       for (const routeId of routeIds) {
         const route = feed.routes.get(routeId);
         if (!route || (input.allowedModes && !input.allowedModes.includes(route.mode))) continue;
@@ -2924,9 +3020,12 @@ function findGtfsItinerariesAtWalkingReachWithStats(
         const transportType = (route.transportType === 'bus' || route.transportType === 'bus_unspecified') && providerCity === 'Україна' ? 'intercity_bus' : route.transportType;
         if (input.allowedTransportTypes && !journeyTransportTypeSelected(transportType, input.allowedTransportTypes)) continue;
         const eligibleStops = intercitySearch && providerCity !== undefined && providerCity !== 'Україна'
-          ? localCityCatchmentStops : corridorStops;
+          ? localCityCatchmentStops : nationalEligibleStops;
         if (!eligibleStops.has(stopId)) continue;
-        candidateStopCountByRoute.set(routeId, (candidateStopCountByRoute.get(routeId) ?? 0) + 1);
+        // Repeated calls at one loop stop are distinct graph endpoints.
+        const stopCallCount = stopEntries.reduce((count, entry) =>
+          count + (feed.trips.get(entry.tripId)?.routeId === routeId ? 1 : 0), 0);
+        candidateStopCallCountByRoute.set(routeId, (candidateStopCallCountByRoute.get(routeId) ?? 0) + stopCallCount);
       }
     }
     // Weight route budgets by eligible service volume and stop-pair opportunity.
@@ -3032,13 +3131,13 @@ function findGtfsItinerariesAtWalkingReachWithStats(
     let demandTripsWithEligibleStops = 0;
     let demandTripInstancesBuilt = 0;
     for (const [tripId, trip] of feed.trips) {
-      const candidateStops = candidateStopCountByRoute.get(trip.routeId) ?? 0;
+      const candidateStops = candidateStopCallCountByRoute.get(trip.routeId) ?? 0;
       if (candidateStops < 2) continue;
       const stops = feed.stopTimes.get(tripId);
       if (!stops || stops.length < 2) continue;
       const providerCity = feed.providersByRoute?.get(trip.routeId)?.city ?? input.providerCity;
       const eligibleStopIds = intercitySearch && providerCity !== undefined && providerCity !== 'Україна'
-        ? localCityCatchmentStops : corridorStops;
+        ? localCityCatchmentStops : nationalEligibleStops;
       const eligibleIndexes = stops.flatMap((stopTime, index) => eligibleStopIds.has(stopTime.stopId)
         && interchangeStopIds.has(stopTime.stopId) ? [index] : []);
       if (eligibleIndexes.length < 2) continue;
@@ -3069,10 +3168,11 @@ function findGtfsItinerariesAtWalkingReachWithStats(
             const to = toEvent.stopTime;
             if (shouldOmitGtfsStopPairBeyondLocalWindow(maximumTransfers, fromCursor, toCursor,
               destinationStopIds.has(to.stopId), isQueryFrontierTransfer(from.stopId, to.stopId))) continue;
-            if (!toEvent.canAlight || to.arrivalSeconds < from.departureSeconds) continue;
+            if (!toEvent.canAlight || to.arrivalSeconds <= from.departureSeconds) continue;
             const arrivalAt = toEvent.arrivalAt;
-            if (!arrivalAt || arrivalAt < departureAt || arrivalAt > journeyEnd
-              || arrivalAt.getTime() - departureAt.getTime() > 12 * 60 * 60_000) continue;
+            if (!arrivalAt || arrivalAt <= departureAt || arrivalAt > journeyEnd
+              || (arrivalAt.getTime() - departureAt.getTime() > MAX_INTERCHANGE_RIDE_SECONDS * 1000
+                && !destinationStopIds.has(to.stopId))) continue;
             if (!canBelongToDirectOnlyJourney(from.stopId, to.stopId)) continue;
             if (originStopIds.has(from.stopId) && interchangeStopIds.has(to.stopId)) {
               const fromStop = feed.stops.get(from.stopId);
@@ -3432,7 +3532,7 @@ function findGtfsItinerariesAtWalkingReachWithStats(
       const graphSegmentLimitPerRoute = graphSegmentBudgetByRoute.get(trip.routeId) ?? 0;
       if (graphSegmentLimitPerRoute === 0) continue;
       const localFeedInIntercitySearch = intercitySearch && providerCity !== undefined && providerCity !== 'Україна';
-      const eligibleStopIds = localFeedInIntercitySearch ? localCityCatchmentStops : corridorStops;
+      const eligibleStopIds = localFeedInIntercitySearch ? localCityCatchmentStops : nationalEligibleStops;
       const eligibleIndexes = stops.flatMap((stop, index) => eligibleStopIds.has(stop.stopId)
         && interchangeStopIds.has(stop.stopId) ? [index] : []);
       if (eligibleIndexes.length < 2) continue;
@@ -3825,7 +3925,7 @@ function findGtfsItinerariesAtWalkingReachWithStats(
   // idempotent, so it never changes a fresh graph but always re-times, drops or
   // cancels the segments of a restored one to the current snapshot.
   const realtimeOverlay = applyGtfsRealtimeOverlay(feed, segments, segmentShapeIndexes, {
-    earliestDeparture: input.earliestDeparture, journeyEnd,
+    earliestDeparture: input.earliestDeparture, journeyEnd, destinationStopIds,
   });
   segments = realtimeOverlay.segments;
   segmentShapeIndexes = realtimeOverlay.shapeIndexes;
@@ -4121,7 +4221,7 @@ function findGtfsItinerariesAtWalkingReachWithStats(
     sampleReplacement: 0,
   } : undefined;
   const addPath = (path: GtfsDirectJourney[], expectedLegCount: number) => {
-    if (path.length !== expectedLegCount) return;
+    if (path.length !== expectedLegCount || path.some((segment) => segment.arrivalAt <= segment.departureAt)) return;
     const first = path[0];
     const last = path.at(-1)!;
     const accessMeters = first.distanceToOriginStopMeters;
@@ -4141,7 +4241,13 @@ function findGtfsItinerariesAtWalkingReachWithStats(
     const egressSeconds = walkingSeconds(egressMeters);
     const arrivalAt = new Date(last.arrivalAt.getTime() + egressSeconds * 1000);
     const durationSeconds = Math.ceil((arrivalAt.getTime() - departureAt.getTime()) / 1000);
-    if (durationSeconds > maximumJourneySeconds) return;
+    // The horizon bounds vehicle travel, not the last pedestrian metre: a
+    // vehicle that arrives inside the window is a real ride even when the walk
+    // from its stop to the door crosses the boundary. Without this allowance a
+    // 23 h 50 min intercity arrival was discarded over a 12-minute walk.
+    const vehicleArrivalSeconds = Math.ceil((last.arrivalAt.getTime() - departureAt.getTime()) / 1000);
+    if (vehicleArrivalSeconds > maximumJourneySeconds) return;
+    if (durationSeconds > maximumJourneySeconds + MAX_EGRESS_SPILL_SECONDS) return;
     const initialWaitSeconds = Math.max(0, Math.ceil((first.departureAt.getTime()
       - departureAt.getTime() - walkingSeconds(accessMeters) * 1000) / 1000));
     const transferWaitingSeconds = path.slice(1).reduce((total, segment, index) => {
@@ -4754,16 +4860,17 @@ function estimateGtfsFeedCacheBytes(feed: GtfsTimetableFeed): number {
   return Math.max(1, retainedRecords + ancillary);
 }
 
-export function cachedGtfsTimetable(providerId: string, url: string, now = Date.now(), defaultTimezone = 'Europe/Kyiv'): Promise<GtfsTimetableFeed> {
-  return feedCache.getOrLoad(gtfsTimetableCacheKey(providerId, url, defaultTimezone), async () => {
-    const { data } = await fetchBinary(url, MAX_FEED_BYTES, 45_000);
-    const unzipped = unzipSync(data, { filter: (file) => /(^|\/)(agency|routes|stops|trips|stop_times|calendar|calendar_dates|shapes|transfers|pathways|levels|fare_attributes|fare_rules|fare_media|fare_products|fare_leg_rules|fare_leg_join_rules|fare_transfer_rules|rider_categories|timeframes|networks|route_networks|areas|stop_areas)\.txt$/.test(file.name) && file.originalSize < 200 * 1024 * 1024 });
-    const files = Object.fromEntries(Object.entries(unzipped).map(([name, content]) => [name.split('/').pop() as string, content]));
-    return { ...parseGtfsTimetable(files, new Date(now), defaultTimezone), staticFeedSha256: gtfsArchiveSha256(data) };
-  }, estimateGtfsFeedCacheBytes, now);
+export function gtfsTimetableCacheKey(providerId: string, url: string, defaultTimezone = 'Europe/Kyiv'): string {
+  // Provider feeds can be repointed without changing provider_id. Include the
+  // source URL and timezone so a catalog update cannot keep serving the old
+  // parsed feed until the previous URL's TTL expires. Hash the tuple so URLs
+  // that contain credentials in query parameters are not retained as cache keys.
+  return createHash('sha256').update(JSON.stringify([providerId, url, defaultTimezone])).digest('hex');
 }
 
-/** Keep parsed schedules isolated by provider configuration without retaining feed URLs or credentials in cache keys. */
-export function gtfsTimetableCacheKey(providerId: string, url: string, defaultTimezone = 'Europe/Kyiv'): string {
-  return createHash('sha256').update(JSON.stringify([providerId, url, defaultTimezone])).digest('hex');
+export function cachedGtfsTimetable(providerId: string, url: string, now = Date.now(), defaultTimezone = 'Europe/Kyiv'): Promise<GtfsTimetableFeed> {
+  return feedCache.getOrLoad(gtfsTimetableCacheKey(providerId, url, defaultTimezone), async () => {
+    const { files, sourceVersion } = await fetchGtfsFeed(url, MAX_FEED_BYTES);
+    return { ...parseGtfsTimetable(files, new Date(now), defaultTimezone), staticFeedSha256: sourceVersion };
+  }, estimateGtfsFeedCacheBytes, now);
 }

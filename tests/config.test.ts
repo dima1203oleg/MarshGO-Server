@@ -4,6 +4,10 @@ import { getTrustedProxyHops, validateRuntimeConfig } from '../server/config';
 
 const validProductionConfig: NodeJS.ProcessEnv = {
   NODE_ENV: 'production',
+  MARSHGO_BUILD_ID: 'release-test.1',
+  MARSHGO_BUILD_SHA: 'a'.repeat(40),
+  MARSHGO_BUILD_TIME: '2026-10-29T09:30:00Z',
+  MARSHGO_SOURCE_STATE: 'clean',
   TRUST_PROXY_HOPS: '1',
   SESSION_SECRET: 'a'.repeat(64),
   CORS_ORIGINS: 'https://marshgo.example,capacitor://localhost',
@@ -35,6 +39,13 @@ describe('runtime production configuration', () => {
       TWILIO_AUTH_TOKEN: undefined,
       TWILIO_FROM_NUMBER: undefined,
     }));
+  });
+
+  it('fails closed when production build metadata is missing, malformed, or dirty', () => {
+    assert.throws(() => validateRuntimeConfig({ ...validProductionConfig, MARSHGO_BUILD_SHA: undefined }), /clean, SHA-pinned MARSHGO build metadata/);
+    assert.throws(() => validateRuntimeConfig({ ...validProductionConfig, MARSHGO_BUILD_SHA: 'a'.repeat(39) }), /clean, SHA-pinned MARSHGO build metadata/);
+    assert.throws(() => validateRuntimeConfig({ ...validProductionConfig, MARSHGO_BUILD_TIME: 'not-a-time' }), /clean, SHA-pinned MARSHGO build metadata/);
+    assert.throws(() => validateRuntimeConfig({ ...validProductionConfig, MARSHGO_SOURCE_STATE: 'dirty' }), /clean, SHA-pinned MARSHGO build metadata/);
   });
 
   it('does not apply production restrictions to development', () => {
@@ -85,8 +96,12 @@ describe('runtime production configuration', () => {
     assert.throws(() => validateRuntimeConfig({
       ...validProductionConfig,
       GEOCODING_PROVIDER: 'photon',
-      GEOCODING_ENGINE_URL: 'https://photon.komoot.io/api/',
+      GEOCODING_ENGINE_URL: 'https://photon.komoot.io./api/',
     }), /must not use the public Photon demo/);
+    assert.throws(() => validateRuntimeConfig({
+      ...validProductionConfig,
+      GEOCODING_ENGINE_URL: 'https://nominatim.openstreetmap.org./search',
+    }), /Public Nominatim does not support place autocomplete/);
     assert.throws(() => validateRuntimeConfig({
       ...validProductionConfig,
       GEOCODING_PROVIDER: 'photon',
@@ -98,6 +113,46 @@ describe('runtime production configuration', () => {
       GEOCODING_ENGINE_URL: 'https://geocoder.marshgo.example/api/',
       GEOCODING_REVERSE_URL: 'https://geocoder.marshgo.example/reverse/',
     }));
+  });
+
+  it('rejects malformed regional bicycle routing configuration', () => {
+    for (const value of ['{', '[]', '{}', '[null]', JSON.stringify([{ bbox: [23, 48, 25, 50], url: '' }])]) {
+      assert.throws(() => validateRuntimeConfig({ ...validProductionConfig, BIKING_ROUTING_URLS: value }), /BIKING_ROUTING_URLS/);
+    }
+  });
+
+  it('rejects invalid regional bicycle bbox and URL rules', () => {
+    for (const bbox of [[25, 48, 23, 50], [23, 50, 25, 48], [-181, 48, 25, 50], [23, 48, 181, 50], [23, -91, 25, 50], [23, 48, 25, 91]]) {
+      assert.throws(() => validateRuntimeConfig({
+        ...validProductionConfig,
+        BIKING_ROUTING_URLS: JSON.stringify([{ bbox, url: 'https://biking.example.com/route/v1/bike' }]),
+      }), /BIKING_ROUTING_URLS bbox must be ordered and within WGS84 bounds/);
+    }
+    for (const url of ['http://biking.example.com/route/v1/bike', 'http://pass@biking-router:5000/route/v1/bike', 'ftp://biking-router/route/v1/bike']) {
+      assert.throws(() => validateRuntimeConfig({
+        ...validProductionConfig,
+        BIKING_ROUTING_URLS: JSON.stringify([{ bbox: [23, 48, 25, 50], url }]),
+      }), /BIKING_ROUTING_URLS:/);
+    }
+  });
+
+  it('accepts verified regional bicycle graphs on HTTPS or the private network', () => {
+    assert.doesNotThrow(() => validateRuntimeConfig({
+      ...validProductionConfig,
+      BIKING_ROUTING_URLS: JSON.stringify([
+        { bbox: [23.6, 49.7, 24.3, 50.0], url: 'http://marshgo-bike-router:5000/route/v1/bike' },
+        { bbox: [30.2, 50.2, 31.0, 50.8], url: 'https://biking.example.com/route/v1/bike' },
+      ]),
+    }));
+  });
+
+  it('rejects invalid regional pedestrian bbox rules', () => {
+    for (const bbox of [[25, 48, 23, 50], [23, 50, 25, 48], [-181, 48, 25, 50], [23, 48, 181, 50], [23, -91, 25, 50], [23, 48, 25, 91]]) {
+      assert.throws(() => validateRuntimeConfig({
+        ...validProductionConfig,
+        WALKING_ROUTING_URLS: JSON.stringify([{ bbox, url: 'https://walking.example.com/route/v1/foot' }]),
+      }), /bbox must be ordered and within WGS84 bounds/);
+    }
   });
 
   it('accepts a self-operated pedestrian graph on the private network but never a public plain-HTTP router', () => {

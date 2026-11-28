@@ -34,10 +34,25 @@ describe('transport layer network', () => {
     assert.equal(network.routes.find((route) => route.name === 'M1')?.type, 'metro');
   });
   it('selects all actual directions for one exact GTFS route without prefix collisions', () => {
-    const route = (id: string, geometrySource: 'gtfs_shape' | 'stop_sequence') => ({ id, name: '47', type: 'bus' as const, direction: id, geometrySource, stopCount: 2, coordinates: [[24, 49], [24.1, 49.1]] as [number, number][] });
-    const candidateNetwork = { routes: [route('R1|0', 'gtfs_shape'), route('R1|1', 'gtfs_shape'), route('R1|2', 'stop_sequence'), route('R10|0', 'gtfs_shape')], stops: [], bbox: null };
+    const route = (routeId: string, id: string, geometrySource: 'gtfs_shape' | 'stop_sequence') => ({ id, routeId, name: '47', type: 'bus' as const, direction: id, geometrySource, stopCount: 2, coordinates: [[24, 49], [24.1, 49.1]] as [number, number][] });
+    const candidateNetwork = { routes: [route('R1', 'R1|0', 'gtfs_shape'), route('R1', 'R1|1', 'gtfs_shape'), route('R1', 'R1|2', 'stop_sequence'), route('R10', 'R10|0', 'gtfs_shape')], stops: [], bbox: null };
     assert.deepEqual(networkRoutesForRoute(candidateNetwork, 'R1', 'gtfs_shape').map((item) => item.id), ['R1|0', 'R1|1']);
     assert.deepEqual(networkRoutesForRoute(candidateNetwork, 'R1').map((item) => item.id), ['R1|0', 'R1|1', 'R1|2']);
+  });
+  it('keeps distinct GTFS route and direction identities containing pipes', () => {
+    const network = buildNetwork({
+      'routes.txt': 'route_id,route_short_name,route_type\nR|1,T,0\nR,B,3\n',
+      'stops.txt': 'stop_id,stop_name,stop_lat,stop_lon\nA,A,49.84,24.03\nB,B,49.85,24.04\nC,C,49.86,24.05\nD,D,49.87,24.06\n',
+      'trips.txt': 'route_id,trip_id,direction_id\nR|1,T1,0\nR,T2,1|0\n',
+      'stop_times.txt': 'trip_id,stop_id,stop_sequence\nT1,A,1\nT1,B,2\nT2,C,1\nT2,D,2\n',
+    });
+    assert.deepEqual(network.routes.map(({ routeId, directionId, name, type, coordinates }) => ({ routeId, directionId, name, type, coordinates })), [
+      { routeId: 'R|1', directionId: '0', name: 'T', type: 'tram', coordinates: [[24.03, 49.84], [24.04, 49.85]] },
+      { routeId: 'R', directionId: '1|0', name: 'B', type: 'bus', coordinates: [[24.05, 49.86], [24.06, 49.87]] },
+    ]);
+    assert.equal(new Set(network.routes.map(({ id }) => id)).size, 2);
+    assert.deepEqual(networkRoutesForRoute(network, 'R|1').map(({ routeId }) => routeId), ['R|1']);
+    assert.deepEqual(networkRoutesForRoute(network, 'R').map(({ routeId }) => routeId), ['R']);
   });
   it('classifies GTFS routes named as marshrutkas consistently with journey search', () => {
     const network = buildNetwork({
@@ -55,7 +70,7 @@ describe('transport layer network', () => {
       'trips.txt': 'route_id,trip_id,direction_id,shape_id\nbus,TB,0,\nminibus,TM,0,\nambiguous,TA,0,\ncommunal-taxi,TC,0,\n',
       'stop_times.txt': 'trip_id,stop_id,stop_sequence\nTB,A,1\nTB,B,2\nTM,A,1\nTM,B,2\nTA,A,1\nTA,B,2\nTC,A,1\nTC,B,2\n',
     });
-    const typeByRouteId = new Map(network.routes.map((route) => [route.id.split('|')[0], route.type]));
+    const typeByRouteId = new Map(network.routes.map((route) => [route.routeId, route.type]));
     assert.equal(typeByRouteId.get('bus'), 'bus');
     assert.equal(typeByRouteId.get('ambiguous'), 'bus');
     assert.equal(typeByRouteId.get('minibus'), 'marshrutka');
@@ -103,6 +118,19 @@ describe('official GeoJSON network normalization', () => {
     assert.equal(geoJsonMode('Львів — minibus routes'), 'marshrutka');
     assert.equal(geoJsonMode('Львів — автобусні маршрути'), null, 'generic route wording must not misclassify buses as minibuses');
     assert.equal(geoJsonMode('Львів — маршрутний автобус № 5'), null, 'a bus route description is not a minibus provider feed');
+  });
+  it('keeps distinct GeoJSON route and direction identities containing pipes', () => {
+    const network = buildGeoJsonNetwork({ features: [
+      { geometry: { type: 'LineString', coordinates: [[30.1, 50.1], [30.2, 50.2]] }, properties: { num_route: 'M|1', napryamok: '0' } },
+      { geometry: { type: 'LineString', coordinates: [[30.3, 50.3], [30.4, 50.4]] }, properties: { num_route: 'M', napryamok: '1|0' } },
+    ] }, 'metro');
+    assert.deepEqual(network.routes.map(({ routeId, direction }) => ({ routeId, direction })), [
+      { routeId: 'M|1', direction: '0' },
+      { routeId: 'M', direction: '1|0' },
+    ]);
+    assert.equal(new Set(network.routes.map(({ id }) => id)).size, 2);
+    assert.deepEqual(networkRoutesForRoute(network, 'M|1').map(({ routeId }) => routeId), ['M|1']);
+    assert.deepEqual(networkRoutesForRoute(network, 'M').map(({ routeId }) => routeId), ['M']);
   });
   it('rejects non-FeatureCollection payloads and ignores malformed/invalid coordinates', () => {
     assert.throws(() => buildGeoJsonNetwork({}, 'metro'), /FeatureCollection/);

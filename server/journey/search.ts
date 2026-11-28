@@ -1,5 +1,6 @@
 import { canonicalJourneyTransportType, JOURNEY_STRATEGIES, JOURNEY_TRANSPORT_TYPES, journeyTransportTypeSelected, type JourneyPreferences, type JourneyStrategy } from './types';
 import type { TransitJourneyMode } from './gtfsTimetable';
+import type { RouteEstimateOptions } from './micromobilityEstimates';
 
 export interface JourneySearchRequest {
   origin: { name: string; coordinates: [number, number] };
@@ -17,7 +18,7 @@ export interface JourneySearchTruncationState {
 }
 
 // The GTFS worker bounds intercity routing itself; an API-level distance cutoff
-// would hide national rail and bus candidates before that bounded search runs.
+// would hide spatially eligible, authorized national rail and bus candidates.
 export function shouldSearchGtfsTimetables(input: {
   routeDistanceMeters: number;
   eligibleProviderCount: number;
@@ -86,6 +87,26 @@ export function getJourneySearchPartialReasons(input: {
 export const JOURNEY_SEARCH_TRANSIT_MODES: readonly TransitJourneyMode[] = [
   'BUS', 'MINIBUS', 'RAIL', 'TRAM', 'TROLLEYBUS', 'METRO',
 ];
+
+const gtfsRouteTypesByJourneyMode: Record<TransitJourneyMode, readonly string[]> = {
+  BUS: ['bus', 'intercity_bus'],
+  MINIBUS: ['marshrutka'],
+  RAIL: ['train', 'suburban', 'city_train'],
+  TRAM: ['tram'],
+  TROLLEYBUS: ['trolleybus'],
+  METRO: ['metro'],
+  FERRY: ['ferry'],
+  FUNICULAR: ['funicular'],
+};
+
+/** A feed URL/reachability probe is not proof that the feed contains a searchable route. */
+export function hasGtfsRouteEvidence(
+  mode: TransitJourneyMode,
+  counts: Readonly<Record<string, number>> | null | undefined,
+): boolean {
+  if (!counts) return false;
+  return gtfsRouteTypesByJourneyMode[mode].some((type) => Number(counts[`routes_${type}`] ?? 0) > 0);
+}
 
 /**
  * One bound for every place label a journey can carry — search, offers, demands
@@ -250,6 +271,19 @@ export function transitProviderAllowed(preferences: JourneyPreferences, transpor
   const selectedForType = category ? preferences.allowedTransitProvidersByType?.[category] : undefined;
   if (selectedForType !== undefined) return selectedForType.includes(operator);
   return !preferences.allowedTransitProviders?.length || preferences.allowedTransitProviders.includes(operator);
+}
+
+/** Per-rental-mode choices take precedence; an explicit empty list excludes that mode. */
+export function micromobilityEstimateOptions(
+  preferences: JourneyPreferences,
+  mode: 'bike' | 'scooter',
+  options: RouteEstimateOptions,
+): RouteEstimateOptions | null {
+  const selectedForMode = preferences.allowedProviderIdsByType?.[mode];
+  if (selectedForMode?.length === 0) return null;
+  if (selectedForMode !== undefined) return { ...options, allowedProviderIds: selectedForMode };
+  if (preferences.allowedProviderIds?.length) return { ...options, allowedProviderIds: preferences.allowedProviderIds };
+  return options;
 }
 
 const transportTypesByTransitMode: Record<TransitJourneyMode, readonly NonNullable<JourneyPreferences['allowedTransportTypes']>[number][]> = {

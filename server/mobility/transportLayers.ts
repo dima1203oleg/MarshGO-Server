@@ -1,10 +1,13 @@
-import { unzipSync, strFromU8 } from 'fflate';
+import { createHmac, randomBytes } from 'node:crypto';
+import { strFromU8 } from 'fflate';
 import bindings from 'gtfs-realtime-bindings';
 import { z } from 'zod';
 import { cacheKey, smartCache } from '../cache/cacheService';
 import { fetchBinary, fetchJson, UnsafeUrlError } from './safeFetch';
 import { parseCsvLine, routeTypeLabel } from './gtfs';
+import { fetchGtfsFiles } from './gtfsComponents';
 import { extractVehicleList, matchJsonVehicleRoute } from './jsonVehicles';
+import { pointIsInsideUkraine } from './gbfs';
 import { bboxOf, type Bbox } from './types';
 import { isFreshMobilityTimestamp, LIVE_MOBILITY_MAX_AGE_MS, parseMobilityTimestamp } from './timestamps';
 
@@ -16,20 +19,45 @@ export type LineType = 'bus' | 'marshrutka' | 'trolleybus' | 'tram' | 'metro' | 
 const LINE_TYPES = new Set<string>(['bus', 'marshrutka', 'trolleybus', 'tram', 'metro', 'train', 'suburban', 'city_train', 'funicular']);
 export const isLineType = (value: string): value is LineType => LINE_TYPES.has(value);
 
+// Stable source identifiers (including fleet IMEI/registration values) must
+// never be returned to clients. Production's SESSION_SECRET gives stable IDs
+// across restarts; local environments use a process-scoped key.
+const vehicleIdKey = process.env.SESSION_SECRET
+  ? createHmac('sha256', process.env.SESSION_SECRET).update('marshgo-live-vehicle-id:v1').digest()
+  : randomBytes(32);
+export function publicJsonVehicleId(providerId: string, vehicle: Record<string, unknown>): string | null {
+  const raw = [vehicle.vehicle_id, vehicle.id, vehicle.license_plate, vehicle.gov_number, vehicle.imei]
+    .find((value) => (typeof value === 'string' || typeof value === 'number') && String(value).trim().length > 0);
+  if (raw === undefined) return null;
+  const opaque = createHmac('sha256', vehicleIdKey)
+    .update(`${providerId}\0${String(raw).trim()}`)
+    .digest('hex')
+    .slice(0, 24);
+  return `${providerId}:${opaque}`;
+}
+
 export interface NetworkStop { id: string; name: string; lon: number; lat: number; types: LineType[]; routes: string[] }
-export interface NetworkRoute { id: string; name: string; type: LineType; direction: string; directionId?: string; geometrySource?: 'gtfs_shape' | 'stop_sequence' | 'provider_geojson'; stopCount: number; coordinates: Array<[number, number]> }
+export interface NetworkRoute { id: string; routeId: string; name: string; type: LineType; direction: string; directionId?: string; geometrySource?: 'gtfs_shape' | 'stop_sequence' | 'provider_geojson'; stopCount: number; coordinates: Array<[number, number]> }
 export interface TransportNetwork { stops: NetworkStop[]; routes: NetworkRoute[]; bbox: Bbox | null }
 export const networkSchema = z.object({
   stops: z.array(z.object({ id: z.string(), name: z.string(), lon: z.number().finite().min(-180).max(180), lat: z.number().finite().min(-90).max(90), types: z.array(z.enum(['bus', 'marshrutka', 'trolleybus', 'tram', 'metro', 'train', 'suburban', 'city_train', 'funicular'])), routes: z.array(z.string()) })),
   routes: z.array(z.object({
-    id: z.string(), name: z.string(), type: z.enum(['bus', 'marshrutka', 'trolleybus', 'tram', 'metro', 'train', 'suburban', 'city_train', 'funicular']),
+    id: z.string(), routeId: z.string(), name: z.string(), type: z.enum(['bus', 'marshrutka', 'trolleybus', 'tram', 'metro', 'train', 'suburban', 'city_train', 'funicular']),
     direction: z.string(), directionId: z.string().optional(), geometrySource: z.enum(['gtfs_shape', 'stop_sequence', 'provider_geojson']).optional(),
     stopCount: z.number().int().nonnegative(), coordinates: z.array(z.tuple([z.number().finite().min(-180).max(180), z.number().finite().min(-90).max(90)])).min(2).max(250_000),
   })),
   bbox: z.tuple([z.number().finite().min(-180).max(180), z.number().finite().min(-90).max(90), z.number().finite().min(-180).max(180), z.number().finite().min(-90).max(90)]).nullable(),
 });
-export const NETWORK_CACHE_SCHEMA_VERSION = 2;
-export const GEOJSON_NETWORK_NORMALIZER_VERSION = 2;
+export const NETWORK_CACHE_SCHEMA_VERSION = 3;
+export const GEOJSON_NETWORK_NORMALIZER_VERSION = 3;
+
+function encodeRoutePart(value: string): string {
+  return value.replaceAll('%', '%25').replaceAll('|', '%7C');
+}
+
+function routeKey(...parts: string[]): string {
+  return parts.map(encodeRoutePart).join('|');
+}
 
 function rows(text: string | undefined): Array<Record<string, string>> {
   if (!text) return [];
@@ -82,16 +110,16 @@ export function buildNetwork(files: Record<string, string>): TransportNetwork {
   }
   const typesByStop = new Map<string, Set<LineType>>();
   const routesByStop = new Map<string, Set<string>>();
-  const longestByKey = new Map<string, { tripId: string; count: number }>();
+  const longestByKey = new Map<string, { tripId: string; routeId: string; count: number }>();
   for (const [tripId, list] of tripStops) {
     const meta = tripRoute.get(tripId)!; const type = routeInfo.get(meta.routeId)!.type;
     for (const { stopId } of list) {
       const set = typesByStop.get(stopId) ?? new Set<LineType>(); set.add(type); typesByStop.set(stopId, set);
       const routeNames = routesByStop.get(stopId) ?? new Set<string>(); routeNames.add(routeInfo.get(meta.routeId)!.name); routesByStop.set(stopId, routeNames);
     }
-    const key = `${meta.routeId}|${meta.direction}`;
+    const key = routeKey(meta.routeId, meta.direction);
     const best = longestByKey.get(key);
-    if (!best || list.length > best.count) longestByKey.set(key, { tripId, count: list.length });
+    if (!best || list.length > best.count) longestByKey.set(key, { tripId, routeId: meta.routeId, count: list.length });
   }
 
   const shapes = new Map<string, Array<{ seq: number; lon: number; lat: number }>>();
@@ -106,8 +134,8 @@ export function buildNetwork(files: Record<string, string>): TransportNetwork {
   }
 
   const routes: NetworkRoute[] = [];
-  for (const [key, { tripId }] of longestByKey) {
-    const routeId = key.split('|')[0]; const info = routeInfo.get(routeId)!; const meta = tripRoute.get(tripId)!;
+  for (const [key, { tripId, routeId }] of longestByKey) {
+    const info = routeInfo.get(routeId)!; const meta = tripRoute.get(tripId)!;
     const shape = meta.shapeId ? shapes.get(meta.shapeId) : undefined;
     let coordinates: Array<[number, number]> = [];
     if (shape && shape.length >= 2) coordinates = shape.sort((a, b) => a.seq - b.seq).map((p): [number, number] => [p.lon, p.lat]);
@@ -115,7 +143,7 @@ export function buildNetwork(files: Record<string, string>): TransportNetwork {
       const stop = stopById.get(stopId); return stop ? [{ id: stopId, ...stop }] : [];
     });
     if (!shape || shape.length < 2) coordinates = orderedStops.map((stop): [number, number] => [stop.lon, stop.lat]);
-    if (coordinates.length >= 2) routes.push({ id: key, name: info.name, type: info.type, directionId: meta.direction,
+    if (coordinates.length >= 2) routes.push({ id: key, routeId, name: info.name, type: info.type, directionId: meta.direction,
       geometrySource: shape && shape.length >= 2 ? 'gtfs_shape' : 'stop_sequence',
       direction: orderedStops.length >= 2 ? `${orderedStops[0].name} → ${orderedStops[orderedStops.length - 1].name}` : '',
       stopCount: orderedStops.length, coordinates: decimate(coordinates, 160) });
@@ -178,8 +206,8 @@ export function buildGeoJsonNetwork(body: unknown, mode: LineType): TransportNet
       if (coordinates.length < 2) return;
       // A MultiLineString may contain disjoint alternatives. Keep each path separate
       // instead of flattening it into a false straight connector on the map.
-      const pathSuffix = lineParts.length > 1 ? `|${featureId}:${partIndex}` : '';
-      const key = `${name}|${direction}${pathSuffix}`;
+      const pathSuffix = lineParts.length > 1 ? `${featureId}:${partIndex}` : '';
+      const key = pathSuffix ? routeKey(name, direction, pathSuffix) : routeKey(name, direction);
       const list = groups.get(key) ?? [];
       list.push({ name, direction, order: Number(props.order_ ?? props.sequence ?? 0), coordinates,
         ...(props.from_stop_ ? { from: String(props.from_stop_) } : {}), ...(props.to_stop_ ? { to: String(props.to_stop_) } : {}) });
@@ -196,7 +224,7 @@ export function buildGeoJsonNetwork(body: unknown, mode: LineType): TransportNet
     }
     if (coordinates.length < 2) continue;
     const first = segments[0], last = segments[segments.length - 1];
-    routes.push({ id: key, name: first.name, type: mode, geometrySource: 'provider_geojson', direction: first.from && last.to ? `${first.from} → ${last.to}` : first.direction,
+    routes.push({ id: key, routeId: first.name, name: first.name, type: mode, geometrySource: 'provider_geojson', direction: first.from && last.to ? `${first.from} → ${last.to}` : first.direction,
       stopCount: segments.length + 1, coordinates: decimate(coordinates, 240) });
   }
   return { stops, routes, bbox: points.length ? bboxOf(points) ?? null : routes.length ? bboxOf(routes.flatMap((route) => route.coordinates)) ?? null : null };
@@ -211,10 +239,9 @@ export function cachedNetwork(providerId: string, url: string, sourceVersion?: s
     maxL2Bytes: 8 * 1024 * 1024,
     shared: Boolean(version),
   }, async () => {
-    const { data } = await fetchBinary(url, 60 * 1024 * 1024);
-    const unzipped = unzipSync(data, { filter: (file) => WANTED.test(file.name) && file.originalSize < 200 * 1024 * 1024 });
     const files: Record<string, string> = {};
-    for (const [name, content] of Object.entries(unzipped)) files[name.split('/').pop() as string] = strFromU8(content);
+    const gtfsFiles = await fetchGtfsFiles(url, 60 * 1024 * 1024);
+    for (const [name, content] of Object.entries(gtfsFiles)) if (WANTED.test(name)) files[name] = strFromU8(content);
     return buildNetwork(files);
   });
 }
@@ -250,8 +277,7 @@ export function routeInBbox(route: NetworkRoute, bbox: Bbox): boolean { return r
 
 /** Return only the actual direction shapes for one exact raw GTFS route ID. */
 export function networkRoutesForRoute(network: TransportNetwork, routeId: string, geometrySource?: NetworkRoute['geometrySource']): NetworkRoute[] {
-  const prefix = `${routeId}|`;
-  return network.routes.filter((route) => route.id.startsWith(prefix) && (!geometrySource || route.geometrySource === geometrySource));
+  return network.routes.filter((route) => route.routeId === routeId && (!geometrySource || route.geometrySource === geometrySource));
 }
 
 export interface LiveVehicle {
@@ -259,6 +285,11 @@ export interface LiveVehicle {
   bearing: number | null; speed: number | null; timestamp: Date | null; providerId: string;
   /** Present only for GTFS-Realtime VehiclePositions with an identified scheduled trip. */
   tripId?: string; routeId?: string; startDate?: string; currentStopSequence?: number; currentStopId?: string;
+}
+
+/** Keep feeds registered for one country from leaking out-of-country vehicle positions into unrelated map viewports. */
+export function filterVehiclesToCountry(vehicles: LiveVehicle[], expectedCountry?: string): LiveVehicle[] {
+  return expectedCountry === 'UA' ? vehicles.filter((vehicle) => pointIsInsideUkraine([vehicle.lon, vehicle.lat])) : vehicles;
 }
 
 export function parseVehicleTimestamp(value: unknown): Date | null {
@@ -278,7 +309,7 @@ export function parseJsonVehicles(
     const route = matchJsonVehicleRoute(vehicle, routeNames);
     const bearing = Number(vehicle.bearing ?? vehicle.course ?? vehicle.azimuth);
     const speed = Number(vehicle.speed ?? vehicle.speed_mps);
-    out.push({ id: `${providerId}:${String(vehicle.vehicle_id ?? vehicle.id ?? vehicle.license_plate ?? `${lat},${lon}`)}`, lon, lat,
+    out.push({ id: publicJsonVehicleId(providerId, vehicle) ?? `${providerId}:${lat},${lon}`, lon, lat,
       type: asLineType(route.type) ?? 'other', route: route.route, ...(route.routeId ? { routeId: route.routeId } : {}),
       bearing: Number.isFinite(bearing) ? bearing : null, speed: Number.isFinite(speed) && speed >= 0 ? speed : null,
       timestamp: parseVehicleTimestamp(vehicle.timestamp ?? vehicle.updated_at ?? vehicle.last_update ?? vehicle.time), providerId });
@@ -374,23 +405,23 @@ export function parseGtfsRealtimeVehicles(
   return out;
 }
 
-async function loadVehicles(providerId: string, sourceType: string, url: string, routeNames: Map<string, { name: string; type: LineType }>): Promise<LiveVehicle[]> {
+async function loadVehicles(providerId: string, sourceType: string, url: string, routeNames: Map<string, { name: string; type: LineType }>, expectedCountry?: string): Promise<LiveVehicle[]> {
   if (sourceType === 'gtfs_rt') {
     const { data } = await fetchBinary(url, 10 * 1024 * 1024);
-    return parseGtfsRealtimeVehicles(providerId, data, routeNames);
+    return filterVehiclesToCountry(parseGtfsRealtimeVehicles(providerId, data, routeNames), expectedCountry);
   }
   const body = (await fetchJson(url, 12000)).data;
-  return parseJsonVehicles(providerId, body, routeNames);
+  return filterVehiclesToCountry(parseJsonVehicles(providerId, body, routeNames), expectedCountry);
 }
 
 /** Positions are shared between users for ten seconds so a busy map never multiplies requests to city feeds. */
 export function cachedVehicles(
   providerId: string, sourceType: string, url: string,
-  routeNames: Map<string, { name: string; type: LineType }>,
+  routeNames: Map<string, { name: string; type: LineType }>, expectedCountry?: string,
 ): Promise<LiveVehicle[]> {
   const hit = vehicleCache.get(providerId);
   if (hit && Date.now() - hit.at < VEHICLE_TTL_MS) return hit.promise;
-  const promise = loadVehicles(providerId, sourceType, url, routeNames);
+  const promise = loadVehicles(providerId, sourceType, url, routeNames, expectedCountry);
   vehicleCache.set(providerId, { at: Date.now(), promise });
   promise.catch(() => vehicleCache.delete(providerId));
   return promise;
@@ -417,9 +448,8 @@ export function buildRouteTypeEntries(routesText: string | undefined): RouteType
 const ROUTES_ONLY = /(^|\/)routes\.txt$/;
 
 async function loadGtfsRouteTypes(url: string): Promise<RouteTypeEntry[]> {
-  const { data } = await fetchBinary(url, 60 * 1024 * 1024);
-  const unzipped = unzipSync(data, { filter: (file) => ROUTES_ONLY.test(file.name) && file.originalSize < 64 * 1024 * 1024 });
-  const entry = Object.entries(unzipped).find(([name]) => ROUTES_ONLY.test(name));
+  const files = await fetchGtfsFiles(url, 60 * 1024 * 1024);
+  const entry = Object.entries(files).find(([name]) => ROUTES_ONLY.test(name));
   return buildRouteTypeEntries(entry ? strFromU8(entry[1]) : undefined);
 }
 

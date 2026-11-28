@@ -19,7 +19,7 @@ function events(count: number, seeds: (index: number) => EventSeed = () => ({}))
     const seed = seeds(index);
     const stopIndex = index * 3;
     const arrivalSeconds = 28_800 + index * 120;
-    const departureSeconds = arrivalSeconds + 30;
+    const departureSeconds = seed.departureSeconds ?? arrivalSeconds + 30;
     return {
       stopIndex,
       stopTime: {
@@ -89,6 +89,38 @@ test('the twins agree with no transfer window, one boarding stop, and unboardabl
     assert.ok(generated.length > 0 || /absent|one event/.test(testCase.name), `no projection produced for ${testCase.name}`);
     assert.deepEqual(visited, generated, testCase.name);
   }
+});
+
+test('rejects zero-duration pairs without counting them as omitted legs', () => {
+  const zeroDuration = events(22, () => ({ arrivalSeconds: 28_800, departureSeconds: 28_800 }));
+  const rejected = collect(zeroDuration, { ...window, maximumTransfers: 4 });
+  assert.deepEqual(rejected.generated, []);
+  assert.deepEqual(rejected.visited, []);
+
+  const effectiveZero = events(2);
+  effectiveZero[0].departureAt = effectiveZero[1].arrivalAt;
+  const effectiveRejected = collect(effectiveZero, { ...window, maximumTransfers: 0 });
+  assert.deepEqual(effectiveRejected.generated, []);
+  assert.deepEqual(effectiveRejected.visited, []);
+
+  const effectiveZeroBeyondWindow = events(22);
+  const delayedArrival = effectiveZeroBeyondWindow[21];
+  const effectiveDepartureAt = new Date(delayedArrival.scheduledArrivalAt!.getTime() - 1_000);
+  effectiveZeroBeyondWindow[0].departureAt = effectiveDepartureAt;
+  delayedArrival.arrivalAt = effectiveDepartureAt;
+  effectiveZeroBeyondWindow.slice(1).forEach((event) => {
+    event.departureAt = new Date(effectiveDepartureAt.getTime() + 60_000);
+  });
+  const omittedRejected = collect(effectiveZeroBeyondWindow, { ...window, maximumTransfers: 1 });
+  assert.deepEqual(omittedRejected.generated, []);
+  assert.deepEqual(omittedRejected.visited, []);
+
+  const positiveLoop = events(3, (index) => ({
+    stopId: 'loop', arrivalSeconds: 28_800 + index * 120, departureSeconds: 28_800 + index * 120,
+  }));
+  const retained = collect(positiveLoop, { ...window, maximumTransfers: 0 });
+  assert.equal(retained.generated.length, 3);
+  assert.deepEqual(retained.visited, retained.generated);
 });
 
 test('retains a long query-frontier transfer pair while pruning unrelated long pairs', () => {

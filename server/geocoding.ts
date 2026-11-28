@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isPublicPhotonEvaluationEndpoint, PUBLIC_PHOTON_PRODUCTION_ERROR } from './geocodingPolicy';
 
 export type PlaceSuggestion = {
   label: string;
@@ -9,9 +10,22 @@ export type PlaceSuggestion = {
 
 export type PlaceBias = { latitude: number; longitude: number };
 
+/** Parse optional query-string coordinates without letting malformed bias block place search. */
+export function parsePlaceBias(latitude: unknown, longitude: unknown): PlaceBias | undefined {
+  if (typeof latitude !== 'string' || typeof longitude !== 'string' || latitude.trim() === '' || longitude.trim() === '') return undefined;
+  const parsedLatitude = Number(latitude);
+  const parsedLongitude = Number(longitude);
+  if (!Number.isFinite(parsedLatitude) || Math.abs(parsedLatitude) > 90
+    || !Number.isFinite(parsedLongitude) || Math.abs(parsedLongitude) > 180) return undefined;
+  return { latitude: parsedLatitude, longitude: parsedLongitude };
+}
+
+
 export class GeocodingUnavailableError extends Error {
   constructor(message = 'Geocoding service is not configured') { super(message); }
 }
+
+export class GeocodingConfigurationError extends GeocodingUnavailableError {}
 
 /**
  * Nominatim `display_name` is a postal dump ("…міська громада, …район, …область, 58002, Україна").
@@ -163,12 +177,15 @@ async function reverseGeocodeUncached(latitude: number, longitude: number): Prom
     throw new GeocodingUnavailableError('Reverse geocoding coordinates are invalid');
   }
   const endpoint = process.env.GEOCODING_REVERSE_URL;
-  if (!endpoint) throw new GeocodingUnavailableError('Reverse geocoder is not configured');
+  if (!endpoint) throw new GeocodingConfigurationError('Reverse geocoder is not configured');
   let url: URL;
   try { url = new URL(endpoint); }
-  catch { throw new GeocodingUnavailableError('Reverse geocoder endpoint is invalid'); }
+  catch { throw new GeocodingConfigurationError('Reverse geocoder endpoint is invalid'); }
+  if (process.env.NODE_ENV === 'production' && isPublicPhotonEvaluationEndpoint(url)) {
+    throw new GeocodingConfigurationError(PUBLIC_PHOTON_PRODUCTION_ERROR);
+  }
   if (url.protocol !== 'https:' && process.env.NODE_ENV === 'production') {
-    throw new GeocodingUnavailableError('Production geocoder must use HTTPS');
+    throw new GeocodingConfigurationError('Production geocoder must use HTTPS');
   }
   url.searchParams.set('lat', String(latitude));
   url.searchParams.set('lon', String(longitude));
@@ -200,17 +217,20 @@ function biasViewbox({ latitude, longitude }: PlaceBias): string {
 
 export async function suggestPlaces(query: string, bias?: PlaceBias): Promise<PlaceSuggestion[]> {
   const endpoint = process.env.GEOCODING_ENGINE_URL;
-  if (!endpoint) throw new GeocodingUnavailableError();
+  if (!endpoint) throw new GeocodingConfigurationError();
   let url: URL;
   try { url = new URL(endpoint); }
-  catch { throw new GeocodingUnavailableError('Geocoder endpoint is invalid'); }
+  catch { throw new GeocodingConfigurationError('Geocoder endpoint is invalid'); }
   const photon = process.env.GEOCODING_PROVIDER === 'photon';
   const forwardLocationBias = process.env.GEOCODING_FORWARD_LOCATION_BIAS === 'true';
+  if (process.env.NODE_ENV === 'production' && isPublicPhotonEvaluationEndpoint(url)) {
+    throw new GeocodingConfigurationError(PUBLIC_PHOTON_PRODUCTION_ERROR);
+  }
   if (!photon && url.hostname === 'nominatim.openstreetmap.org') {
-    throw new GeocodingUnavailableError('Public Nominatim does not support place autocomplete; configure Photon or an approved geocoder');
+    throw new GeocodingConfigurationError('Public Nominatim does not support place autocomplete; configure Photon or an approved geocoder');
   }
   if (url.protocol !== 'https:' && process.env.NODE_ENV === 'production') {
-    throw new GeocodingUnavailableError('Production geocoder must use HTTPS');
+    throw new GeocodingConfigurationError('Production geocoder must use HTTPS');
   }
   url.searchParams.set('q', query);
   if (photon) {
@@ -295,7 +315,7 @@ export async function probeGeocoder(now = Date.now()): Promise<GeocoderReadiness
   } catch (error) {
     const reason = error instanceof Error ? error.message : 'geocoder probe failed';
     const misconfigured = !(error instanceof GeocodingUnavailableError)
-      || /Public Nominatim|must use HTTPS|endpoint is invalid|not configured/i.test(reason);
+      || error instanceof GeocodingConfigurationError;
     value = misconfigured
       ? { state: 'misconfigured', checkedAt, reason }
       : { state: 'unreachable', checkedAt, reason };

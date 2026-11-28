@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_MAX_ACCESS_WALKING_METERS, DEFAULT_MAX_EGRESS_WALKING_METERS, DEFAULT_MAX_TRANSFER_WALKING_METERS, DEFAULT_MINIMUM_TRANSFER_BUFFER_SECONDS, MAX_PREFERENCE_WALKING_RADIUS_METERS, createGtfsTransferDecisionContext, eligibleTripInstanceStopEvents, findDirectGtfsJourneys, findGtfsItineraries, findGtfsItinerariesWithStats, findGtfsStopArrivals, maximumGtfsWaitWithinJourney, mergeGtfsTimetables, parseGtfsTimetable, rankGtfsItinerariesForCandidateSampling, retainGtfsBalancedObjectiveSample, sampleGtfsRouteChainCandidates, sampleGtfsTripChainCandidates, selectGtfsCandidatesForCrossProviderSearch, shouldOmitGtfsStopPairBeyondLocalWindow } from '../server/journey/gtfsTimetable';
+import { DEFAULT_MAX_ACCESS_WALKING_METERS, DEFAULT_MAX_EGRESS_WALKING_METERS, DEFAULT_MAX_TRANSFER_WALKING_METERS, DEFAULT_MINIMUM_TRANSFER_BUFFER_SECONDS, MAX_PREFERENCE_WALKING_RADIUS_METERS, applyGtfsRealtimeOverlay, createGtfsTransferDecisionContext, eligibleTripInstanceStopEvents, findDirectGtfsJourneys, findGtfsItineraries, findGtfsItinerariesWithStats, findGtfsStopArrivals, maximumGtfsWaitWithinJourney, mergeGtfsTimetables, parseGtfsTimetable, rankGtfsItinerariesForCandidateSampling, retainGtfsBalancedObjectiveSample, sampleGtfsRouteChainCandidates, sampleGtfsTripChainCandidates, selectGtfsCandidatesForCrossProviderSearch, shouldOmitGtfsStopPairBeyondLocalWindow } from '../server/journey/gtfsTimetable';
 import { scoreJourneys } from '../server/journey/scoring';
 import type { GtfsCandidateGraphSnapshot, GtfsDirectJourney, GtfsItinerary, GtfsTimetableFeed } from '../server/journey/gtfsTimetable';
 import { queryDirectedEventIndexPrototype, validateEventIndexCandidatesWithProductionTransfers } from './helpers/gtfs-event-label-prototype';
@@ -477,6 +477,49 @@ test('finds a scheduled direct bus, preserves route/stops, and converts agency l
   assert.equal(journeys[0].routeGeometry, undefined, 'a missing source shape must not be replaced with a straight line');
   assert.equal(journeys[0].departureAt.toISOString(), '2026-10-12T05:00:00.000Z');
   assert.equal(journeys[0].arrivalAt.toISOString(), '2026-10-12T05:40:00.000Z');
+});
+
+function repeatedStopLoopFeed(arrivalSeconds: number) {
+  const timetable = feed({ withIntermediate: true });
+  timetable.stopTimes.set('t1', [
+    { stopId: 'origin', sequence: 1, arrivalSeconds: 8 * 3600, departureSeconds: 8 * 3600, pickupType: 0, dropOffType: 0 },
+    { stopId: 'middle', sequence: 2, arrivalSeconds: 8 * 3600 + 20 * 60, departureSeconds: 8 * 3600 + 20 * 60, pickupType: 0, dropOffType: 0 },
+    { stopId: 'origin', sequence: 3, arrivalSeconds, departureSeconds: arrivalSeconds, pickupType: 0, dropOffType: 0 },
+  ]);
+  timetable.stopTimesByStop = new Map([
+    ['origin', [{ tripId: 't1', index: 0 }, { tripId: 't1', index: 2 }]],
+    ['middle', [{ tripId: 't1', index: 1 }]],
+  ]);
+  return timetable;
+}
+
+const repeatedStopLoopRequest = () => ({
+  ...request('2026-10-12T04:55:00Z', '2026-10-12T06:00:00Z'),
+  origin: [24.0201, 49.8401] as [number, number], destination: [24.0202, 49.8402] as [number, number],
+  maximumStopDistanceMeters: 100,
+  maximumTransfers: 0,
+});
+
+test('rejects a zero-duration repeated-stop segment in direct and graph searches', () => {
+  const timetable = repeatedStopLoopFeed(8 * 3600);
+  const query = repeatedStopLoopRequest();
+  const direct = findDirectGtfsJourneys(timetable, query);
+  const graph = findGtfsItinerariesWithStats(timetable, query).itineraries;
+  assert.deepEqual({ direct: direct.length, graph: graph.length }, { direct: 0, graph: 0 });
+});
+
+test('retains a positive-duration loop between repeated calls at the same stop', () => {
+  const timetable = repeatedStopLoopFeed(8 * 3600 + 40 * 60);
+  const query = repeatedStopLoopRequest();
+  const direct = findDirectGtfsJourneys(timetable, query);
+  assert.equal(direct.length, 1);
+  assert.equal(direct[0].originStop.id, direct[0].destinationStop.id);
+  assert.equal(direct[0].arrivalAt.getTime() - direct[0].departureAt.getTime(), 40 * 60_000);
+  const graph = findGtfsItinerariesWithStats(timetable, query).itineraries;
+  assert.ok(graph.length > 0);
+  assert.ok(graph.every((journey) => journey.segments.length === 1
+    && journey.segments[0].originStop.id === journey.segments[0].destinationStop.id
+    && journey.segments[0].arrivalAt.getTime() - journey.segments[0].departureAt.getTime() === 40 * 60_000));
 });
 
 test('eligible trip-instance events preserve scheduled stop order, UTC conversion, and pickup/drop-off semantics', () => {
@@ -3671,34 +3714,53 @@ test('keeps nearest stops, represents distinct routes, and reports the bounded s
   assert.equal(result.truncation.stopSelection, true,
     'omitting candidate stops can alter access/departure/transfer paths even when the line is otherwise represented');
 
-  const denseTexts: Record<string, string> = {
+  const denseTexts = (routeCount: number): Record<string, string> => ({
     'agency.txt': 'agency_id,agency_name,agency_url,agency_timezone\na,Test,https://example.test,Europe/Kyiv',
     'routes.txt': ['route_id,agency_id,route_short_name,route_long_name,route_type',
-      ...Array.from({ length: 80 }, (_, index) => `r${index},a,${index},Route ${index},3`)].join('\n'),
+      ...Array.from({ length: routeCount }, (_, index) => `r${index},a,${index},Route ${index},3`)].join('\n'),
     'trips.txt': ['route_id,service_id,trip_id,trip_headsign',
-      ...Array.from({ length: 80 }, (_, index) => `r${index},weekday,t${index},Headsign ${index}`)].join('\n'),
+      ...Array.from({ length: routeCount }, (_, index) => `r${index},weekday,t${index},Headsign ${index}`)].join('\n'),
     'stops.txt': ['stop_id,stop_name,stop_lat,stop_lon',
-      ...Array.from({ length: 80 }, (_, index) => `o${index},Origin ${index},49.8401,${(24.0201 + index * 0.000001).toFixed(7)}`),
-      ...Array.from({ length: 80 }, (_, index) => `d${index},Destination ${index},49.8501,${(24.0301 + index * 0.000001).toFixed(7)}`)].join('\n'),
+      ...Array.from({ length: routeCount }, (_, index) => `o${index},Origin ${index},49.8401,${(24.0201 + index * 0.000001).toFixed(7)}`),
+      ...Array.from({ length: routeCount }, (_, index) => `d${index},Destination ${index},49.8501,${(24.0301 + index * 0.000001).toFixed(7)}`)].join('\n'),
     'stop_times.txt': ['trip_id,arrival_time,departure_time,stop_id,stop_sequence,pickup_type,drop_off_type',
-      ...Array.from({ length: 80 }, (_, index) => [
+      ...Array.from({ length: routeCount }, (_, index) => [
         `t${index},08:00:00,08:00:00,o${index},1,0,0`,
         `t${index},08:40:00,08:40:00,d${index},2,0,0`,
       ]).flat()].join('\n'),
     'calendar.txt': 'service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nweekday,1,0,0,0,0,0,0,20261001,20261031',
-  };
-  const denseRoutes = parseGtfsTimetable(Object.fromEntries(
-    Object.entries(denseTexts).map(([name, text]) => [name, new TextEncoder().encode(text)]),
-  ))!;
-  const dense = findGtfsItinerariesWithStats(mergeGtfsTimetables([
-    { providerId: 'dense-city', providerName: 'Dense city routes', providerCity: 'Львів', feed: denseRoutes },
-  ])!, {
-    ...request('2026-10-12T04:55:00Z', '2026-10-12T05:30:00Z'),
-    maximumStopDistanceMeters: 1000,
-    maximumTransfers: 0,
   });
-  assert.equal(dense.truncation.stopSelection, true,
-    'when the per-side cap stops before 80 distinct route patterns are represented, the omission is a real coverage loss');
+  const searchDenseRoutes = (routeCount: number) => {
+    const denseRoutes = parseGtfsTimetable(Object.fromEntries(
+      Object.entries(denseTexts(routeCount)).map(([name, text]) => [name, new TextEncoder().encode(text)]),
+    ))!;
+    let graph: GtfsCandidateGraphSnapshot | undefined;
+    const result = findGtfsItinerariesWithStats(mergeGtfsTimetables([
+      { providerId: 'dense-city', providerName: 'Dense city routes', providerCity: 'Львів', feed: denseRoutes },
+    ])!, {
+      ...request('2026-10-12T04:55:00Z', '2026-10-12T05:30:00Z'),
+      maximumStopDistanceMeters: 1000,
+      maximumTransfers: 0,
+    }, {}, (snapshot) => { graph = snapshot; });
+    return { result, graph };
+  };
+  const withinWindow = searchDenseRoutes(80);
+  assert.equal(withinWindow.result.truncation.stopSelection, false,
+    'all 80 distinct route patterns fit within the 300-candidate stop window');
+  assert.deepEqual(
+    [...new Set(withinWindow.graph?.segments.map(({ journey }) => journey.routeId))].sort(),
+    Array.from({ length: 80 }, (_, index) => `dense-city:r${index}`).sort(),
+    'every route pattern in the bounded window reaches the candidate graph',
+  );
+
+  const beyondWindow = searchDenseRoutes(320);
+  assert.equal(beyondWindow.result.truncation.stopSelection, true,
+    'route patterns beyond the 300-candidate stop window remain an explicit coverage loss');
+  assert.deepEqual(
+    [...new Set(beyondWindow.graph?.segments.map(({ journey }) => journey.routeId))].sort(),
+    Array.from({ length: 300 }, (_, index) => `dense-city:r${index}`).sort(),
+    'the bounded route-pattern scan retains the nearest 300 routes, not an arbitrary sample',
+  );
 });
 
 test('composes across provider feeds using equivalent Kyiv timezone names and closely matched stops', () => {
@@ -3914,4 +3976,352 @@ test('narrows timezone fallback to geographically confirmed Ukrainian feeds and 
     'agency.txt': enc('agency_id,agency_name,agency_url,agency_timezone\n'),
     'stops.txt': enc('stop_id,stop_name,stop_lat,stop_lon\ns1,Khmelnytskyi Stop,49.4200,26.9800\n'),
   }), /agency_timezone/);
+});
+
+test('an intercity endpoint reach admits a railway station 9 km from the town centre', () => {
+  // Zaporizhzhia's station sits 9.1 km from the city centre; the historical 5 km
+  // intercity reach dropped the whole region from the timetable graph.
+  const originPin: [number, number] = [35.1390, 47.8388];
+  const station = { id: 'station', name: 'Zaporizhzhia-Pasazhyrskyi', lon: 35.0600, lat: 47.8290 };
+  const destination = { id: 'destination', name: 'Kyiv-Pasazhyrskyi', lon: 30.4890, lat: 50.4400 };
+  const build = () => {
+    const timetable = feed();
+    timetable.routes.clear();
+    timetable.trips.clear();
+    timetable.stopTimes.clear();
+    timetable.stopTimesByStop.clear();
+    timetable.stops.clear();
+    timetable.stops.set(station.id, station);
+    timetable.stops.set(destination.id, destination);
+    timetable.routes.set('rail', { name: 'Інтерсіті', mode: 'RAIL', transportType: 'train' });
+    timetable.trips.set('rail-trip', { routeId: 'rail', serviceId: 'weekday', headsign: 'Kyiv' });
+    const stopTimes = [
+      { stopId: station.id, sequence: 1, arrivalSeconds: 11 * 3600, departureSeconds: 11 * 3600, pickupType: 0, dropOffType: 0 },
+      { stopId: destination.id, sequence: 2, arrivalSeconds: 17 * 3600, departureSeconds: 17 * 3600, pickupType: 0, dropOffType: 0 },
+    ];
+    timetable.stopTimes.set('rail-trip', stopTimes);
+    stopTimes.forEach((stopTime, index) => timetable.stopTimesByStop.set(stopTime.stopId, [
+      ...(timetable.stopTimesByStop.get(stopTime.stopId) ?? []), { tripId: 'rail-trip', index },
+    ]));
+    return timetable;
+  };
+  const query = (reach: number) => ({
+    providerId: 'p1', providerName: 'Test Rail', origin: originPin, destination: [destination.lon, destination.lat] as [number, number],
+    earliestDeparture: new Date('2026-10-12T04:55:00Z'), latestDeparture: new Date('2026-10-12T20:00:00Z'),
+    now: new Date('2026-10-08T00:00:00Z'), maximumTransfers: 0, maximumAccessWalkingMeters: reach, maximumEgressWalkingMeters: reach,
+  });
+
+  const narrow = findGtfsItinerariesWithStats(build(), query(5_000));
+  assert.equal(narrow.itineraries.length, 0, 'the 5 km reach cannot see the station 9.1 km away');
+  const widened = findGtfsItinerariesWithStats(build(), query(15_000));
+  assert.ok(widened.itineraries.some((journey) => journey.segments[0]?.tripId === 'rail-trip'),
+    'the 15 km intercity reach must admit the station and produce the direct ride');
+});
+
+test('a national transfer hub outside the origin-destination corridor still produces the itinerary', () => {
+  // Rivne has no direct train to Lviv: every real itinerary changes in Kyiv,
+  // which lies outside the corridor band between the two cities.
+  const origin = { id: 'origin', name: 'Rivne', lon: 26.2516, lat: 50.6199 };
+  const hub = { id: 'hub', name: 'Kyiv-Pasazhyrskyi', lon: 30.4890, lat: 50.4400 };
+  const destination = { id: 'destination', name: 'Lviv', lon: 24.0297, lat: 49.8397 };
+
+  const build = (providerCity: string) => {
+    const timetable = feed();
+    timetable.routes.clear();
+    timetable.trips.clear();
+    timetable.stopTimes.clear();
+    timetable.stopTimesByStop.clear();
+    timetable.stops.clear();
+    if (!timetable.providersByRoute) timetable.providersByRoute = new Map();
+    timetable.providersByRoute.clear();
+    for (const stop of [origin, hub, destination]) timetable.stops.set(stop.id, stop);
+    const legs = [
+      { routeId: 'leg-1', tripId: 'trip-1', from: origin, to: hub, departure: 8 * 3600, arrival: 12 * 3600 },
+      { routeId: 'leg-2', tripId: 'trip-2', from: hub, to: destination, departure: 13 * 3600, arrival: 19 * 3600 },
+    ];
+    for (const leg of legs) {
+      timetable.routes.set(leg.routeId, { name: leg.routeId, mode: 'RAIL', transportType: 'train' });
+      timetable.trips.set(leg.tripId, { routeId: leg.routeId, serviceId: 'weekday', headsign: leg.to.name });
+      timetable.providersByRoute.set(leg.routeId, {
+        id: 'national', name: 'National rail', city: providerCity, fetchedAt: new Date('2026-10-08T00:00:00Z'),
+      });
+      const stopTimes = [
+        { stopId: leg.from.id, sequence: 1, arrivalSeconds: leg.departure, departureSeconds: leg.departure, pickupType: 0, dropOffType: 0 },
+        { stopId: leg.to.id, sequence: 2, arrivalSeconds: leg.arrival, departureSeconds: leg.arrival, pickupType: 0, dropOffType: 0 },
+      ];
+      timetable.stopTimes.set(leg.tripId, stopTimes);
+      stopTimes.forEach((stopTime, index) => timetable.stopTimesByStop.set(stopTime.stopId, [
+        ...(timetable.stopTimesByStop.get(stopTime.stopId) ?? []), { tripId: leg.tripId, index },
+      ]));
+    }
+    return timetable;
+  };
+  const query = {
+    providerId: 'national', providerName: 'National rail', origin: [origin.lon, origin.lat] as [number, number],
+    destination: [destination.lon, destination.lat] as [number, number],
+    earliestDeparture: new Date('2026-10-12T04:55:00Z'), latestDeparture: new Date('2026-10-13T04:55:00Z'),
+    now: new Date('2026-10-08T00:00:00Z'), maximumTransfers: 1, maximumAccessWalkingMeters: 3_000, maximumEgressWalkingMeters: 3_000,
+  };
+
+  const corridorOnly = findGtfsItinerariesWithStats(build('Львів'), query);
+  assert.equal(corridorOnly.itineraries.length, 0,
+    'a city provider keeps the corridor bound, so the far hub is not a candidate');
+  const national = findGtfsItinerariesWithStats(build('Україна'), query);
+  assert.ok(national.itineraries.some((journey) => journey.segments.length === 2),
+    'national provider stops outside the corridor band must stay usable as a transfer hub');
+});
+
+test('a ride inside the horizon survives a trailing walk that spills just past it', () => {
+  const station = { id: 'station', name: 'Station', lon: 24.0200, lat: 49.8400 };
+  const townCentre: [number, number] = [24.0200, 49.8805];
+  const timetable = feed();
+  timetable.routes.clear();
+  timetable.trips.clear();
+  timetable.stopTimes.clear();
+  timetable.stopTimesByStop.clear();
+  timetable.stops.clear();
+  timetable.stops.set(station.id, station);
+  timetable.routes.set('r', { name: 'Rail', mode: 'RAIL', transportType: 'train' });
+  timetable.trips.set('t', { routeId: 'r', serviceId: 'weekday', headsign: 'Station' });
+  const stopTimes = [
+    { stopId: station.id, sequence: 1, arrivalSeconds: 8 * 3600, departureSeconds: 8 * 3600, pickupType: 0, dropOffType: 0 },
+  ];
+  timetable.stopTimes.set('t', stopTimes);
+  timetable.stopTimesByStop.set(station.id, [{ tripId: 't', index: 0 }]);
+  // Two-stop trip: A -> station, so the passenger rides 1 h and lands 4.5 km
+  // from the destination pin (about 1 h of walking on top of a 5 h horizon).
+  const boarding = { id: 'boarding', name: 'Boarding', lon: 24.0200, lat: 49.7500 };
+  timetable.stops.set(boarding.id, boarding);
+  timetable.stopTimes.set('t', [
+    { stopId: boarding.id, sequence: 1, arrivalSeconds: 7 * 3600, departureSeconds: 7 * 3600, pickupType: 0, dropOffType: 0 },
+    { stopId: station.id, sequence: 2, arrivalSeconds: 11 * 3600 + 30 * 60, departureSeconds: 11 * 3600 + 30 * 60, pickupType: 0, dropOffType: 0 },
+  ]);
+  timetable.stopTimesByStop.set(boarding.id, [{ tripId: 't', index: 0 }]);
+  timetable.stopTimesByStop.set(station.id, [{ tripId: 't', index: 1 }]);
+
+  const result = findGtfsItinerariesWithStats(timetable, {
+    providerId: 'p1', providerName: 'Test Rail', origin: [boarding.lon, boarding.lat], destination: townCentre,
+    earliestDeparture: new Date('2026-10-12T04:00:00Z'), latestDeparture: new Date('2026-10-12T06:00:00Z'),
+    now: new Date('2026-10-08T00:00:00Z'), maximumTransfers: 0,
+    maximumAccessWalkingMeters: 1_000, maximumEgressWalkingMeters: 6_000, maximumJourneySeconds: 5 * 3600,
+  });
+  assert.ok(result.itineraries.length > 0,
+    'the vehicle arrives inside the horizon; only the trailing walk crosses it');
+});
+
+test('endpoint walking rejects a radius beyond the intercity budget', () => {
+  assert.throws(() => findGtfsItinerariesWithStats(feed(), {
+    providerId: 'p1', providerName: 'Test Rail',
+    origin: [24.0201, 49.8401] as [number, number],
+    destination: [24.0301, 49.8501] as [number, number],
+    earliestDeparture: new Date('2026-10-12T04:00:00Z'), latestDeparture: new Date('2026-10-12T06:00:00Z'),
+    now: new Date('2026-10-08T00:00:00Z'), maximumTransfers: 0,
+    maximumAccessWalkingMeters: 40_000, maximumEgressWalkingMeters: 1_000,
+  }), /bounds are invalid/, 'walk-shed stays capped at the intercity endpoint budget');
+});
+
+function longRideFeed() {
+  // A single overnight train: boarding 22:10 and alighting 17:15 next day is an
+  // 19 h 05 m ride, which Ukrainian long-distance rail regularly exceeds.
+  const files: Record<string, Uint8Array> = {
+    'agency.txt': new TextEncoder().encode(['agency_id,agency_name,agency_url,agency_timezone', 'a,Test Rail,https://example.test,Europe/Kyiv'].join('\n')),
+    'routes.txt': new TextEncoder().encode(['route_id,agency_id,route_short_name,route_long_name,route_type', 'r,a,81,Overnight,2'].join('\n')),
+    'stops.txt': new TextEncoder().encode([
+      'stop_id,stop_name,stop_lat,stop_lon',
+      'departure_city,Departure City,49.8400,24.0200',
+      'interchange,Town Halt,49.1200,27.0000',
+      'final_city,Final City,48.4700,35.0400',
+    ].join('\n')),
+    'trips.txt': new TextEncoder().encode('route_id,service_id,trip_id,trip_headsign\nr,weekday,t1,Final City'),
+    'stop_times.txt': new TextEncoder().encode([
+      'trip_id,arrival_time,departure_time,stop_id,stop_sequence,pickup_type,drop_off_type',
+      't1,22:10:00,22:10:00,departure_city,1,0,0',
+      't1,28:40:00,28:45:00,interchange,2,0,0',
+      't1,41:15:00,41:15:00,final_city,3,0,0',
+    ].join('\n')),
+    'calendar.txt': new TextEncoder().encode('service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nweekday,1,1,1,1,1,1,1,20261001,20261231'),
+  };
+  return parseGtfsTimetable(files);
+}
+
+test('a 19 h ride that ends at the requested destination is not dropped by the interchange ride guard', () => {
+  const timetable = longRideFeed();
+  const result = findGtfsItinerariesWithStats(timetable, {
+    providerId: 'p1', providerName: 'Test Rail',
+    origin: [24.0201, 49.8401] as [number, number],
+    destination: [35.0401, 48.4701] as [number, number],
+    earliestDeparture: new Date('2026-10-12T20:00:00+03:00'),
+    latestDeparture: new Date('2026-10-14T08:00:00+03:00'),
+    now: new Date('2026-10-08T00:00:00Z'),
+    maximumJourneySeconds: 30 * 60 * 60,
+    maximumTransfers: 0,
+    maximumAccessWalkingMeters: 15_000,
+    maximumEgressWalkingMeters: 15_000,
+  });
+  assert.equal(result.itineraries.length, 1,
+    'the leg alights at the query destination, so only the journey horizon bounds it');
+
+  const segment = result.itineraries[0]!.segments[0]!;
+  timetable.realtimeTripUpdates = new Map([['t1\u000020261012', {
+    tripId: 't1', startDate: '20261012', relationship: 'SCHEDULED',
+    stops: [{ stopSequence: 3, relationship: 'SCHEDULED', arrival: { delaySeconds: 60 } }],
+    updatedAt: new Date('2026-10-12T18:00:00Z'), feedTimestamp: new Date('2026-10-12T18:00:00Z'),
+  }]]);
+  const shapeIndex = {
+    tripId: segment.tripId, serviceDate: segment.serviceDate,
+    fromIndex: 0, toIndex: 2, fromStopId: segment.originStop.id, toStopId: segment.destinationStop.id,
+  };
+  const bounds = {
+    earliestDeparture: new Date('2026-10-12T20:00:00+03:00'),
+    journeyEnd: new Date('2026-10-14T08:00:00+03:00'),
+  };
+  const strictOverlay = applyGtfsRealtimeOverlay(timetable, [segment], [shapeIndex], bounds);
+  assert.equal(strictOverlay.segments.length, 0, 'direct overlay callers retain the strict interchange guard');
+  const destinationOverlay = applyGtfsRealtimeOverlay(timetable, [segment], [shapeIndex], {
+    ...bounds, destinationStopIds: new Set([segment.destinationStop.id]),
+  });
+  assert.equal(destinationOverlay.segments.length, 1, 'the search supplies destination identity to the realtime overlay');
+  assert.equal(destinationOverlay.counts.delays, 1);
+});
+
+test('the interchange ride guard still bounds a leg that merely passes an interchange', () => {
+  const timetable = longRideFeed();
+  const result = findGtfsItinerariesWithStats(timetable, {
+    providerId: 'p1', providerName: 'Test Rail',
+    origin: [24.0201, 49.8401] as [number, number],
+    // Ask for the intermediate halt 6 h 30 m after boarding: inside the guard.
+    destination: [27.0001, 49.1201] as [number, number],
+    earliestDeparture: new Date('2026-10-12T20:00:00+03:00'),
+    latestDeparture: new Date('2026-10-13T08:00:00+03:00'),
+    now: new Date('2026-10-08T00:00:00Z'),
+    maximumJourneySeconds: 24 * 60 * 60,
+    maximumTransfers: 1,
+    maximumAccessWalkingMeters: 15_000,
+    maximumEgressWalkingMeters: 15_000,
+  });
+  assert.equal(result.itineraries.length, 1, 'a normal-length leg still works with transfers enabled');
+});
+
+const nationalDetourFeed = () => parseGtfsTimetable({
+  // National rail feed: the only scheduled link between the two oblast centres
+  // changes at a hub that lies far outside the origin-destination corridor.
+  'agency.txt': new TextEncoder().encode('agency_id,agency_name,agency_url,agency_timezone\na,National Rail,https://example.test,Europe/Kyiv'),
+  'routes.txt': new TextEncoder().encode([
+    'route_id,agency_id,route_short_name,route_long_name,route_type',
+    'west,a,101,Westbound long distance train,2',
+    'east,a,102,Eastbound long distance train,2',
+  ].join('\n')),
+  'stops.txt': new TextEncoder().encode([
+    'stop_id,stop_name,stop_lat,stop_lon',
+    'west_hub,West Centre,49.8400,24.0200',
+    'south_hub,Remote Hub,47.5000,28.5000',
+    'east_hub,East Centre,50.4500,30.5200',
+  ].join('\n')),
+  'trips.txt': new TextEncoder().encode([
+    'route_id,service_id,trip_id,trip_headsign',
+    'west,weekday,t1,Remote Hub',
+    'east,weekday,t2,East Centre',
+  ].join('\n')),
+  'stop_times.txt': new TextEncoder().encode([
+    'trip_id,arrival_time,departure_time,stop_id,stop_sequence,pickup_type,drop_off_type',
+    't1,08:30:00,08:30:00,west_hub,1,0,0',
+    't1,13:30:00,13:30:00,south_hub,2,0,0',
+    't2,15:30:00,15:30:00,south_hub,1,0,0',
+    't2,20:30:00,20:30:00,east_hub,2,0,0',
+  ].join('\n')),
+  'calendar.txt': new TextEncoder().encode('service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nweekday,1,1,1,1,1,1,1,20261001,20261231'),
+});
+
+test('a national feed transfer beyond the corridor band still produces the itinerary', () => {
+  // Rivne-Lviv style query: no direct train exists, every real trip changes in
+  // a distant hub that the origin-destination corridor band never contains.
+  const timetable = mergeGtfsTimetables([{
+    providerId: 'national', providerName: 'National Rail', providerCity: 'Україна', feed: nationalDetourFeed(),
+  }])!;
+  const result = findGtfsItinerariesWithStats(timetable, {
+    providerId: 'p1', providerName: 'National Rail',
+    origin: [24.0350, 49.8480] as [number, number],
+    destination: [30.5230, 50.4500] as [number, number],
+    earliestDeparture: new Date('2026-10-12T08:00:00+03:00'),
+    latestDeparture: new Date('2026-10-13T08:00:00+03:00'),
+    now: new Date('2026-10-08T00:00:00Z'),
+    maximumJourneySeconds: 24 * 60 * 60,
+    maximumTransfers: 1,
+    maximumAccessWalkingMeters: 15_000,
+    maximumEgressWalkingMeters: 15_000,
+  });
+  assert.equal(result.itineraries.length, 1, 'the remote national hub is an eligible interchange');
+  assert.equal(result.itineraries[0]?.segments.filter((segment) => segment.mode === 'RAIL').length, 2);
+});
+
+const denseCityRailFeed = () => {
+  // A dense urban surface network plus one national railway station 4 km from
+  // the requested centre: further away than every one of the 320 tram stops.
+  const stops = ['stop_id,stop_name,stop_lat,stop_lon'];
+  const routes = ['route_id,agency_id,route_short_name,route_long_name,route_type'];
+  const trips = ['route_id,service_id,trip_id,trip_headsign'];
+  const stopTimes = ['trip_id,arrival_time,departure_time,stop_id,stop_sequence,pickup_type,drop_off_type'];
+  for (let route = 0; route < 8; route++) {
+    routes.push(`t${route},c,${route + 1},Tram ${route + 1},0`);
+    trips.push(`t${route},weekday,city_t${route},Centre`);
+    for (let index = 0; index < 40; index++) {
+      const id = `tram_${route}_${index}`;
+      const lat = 49.8400 + index * 0.00004;
+      const lon = 24.0300 + route * 0.00002;
+      stops.push(`${id},Tram ${route} ${index},${lat.toFixed(6)},${lon.toFixed(6)}`);
+      const minutes = 8 * 60 + index * 2;
+      const time = `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}:00`;
+      stopTimes.push(`city_t${route},${time},${time},${id},${index + 1},0,0`);
+    }
+  }
+  return {
+    city: parseGtfsTimetable({
+      'agency.txt': new TextEncoder().encode('agency_id,agency_name,agency_url,agency_timezone\nc,City Tram,https://example.test,Europe/Kyiv'),
+      'routes.txt': new TextEncoder().encode(routes.join('\n')),
+      'stops.txt': new TextEncoder().encode(stops.join('\n')),
+      'trips.txt': new TextEncoder().encode(trips.join('\n')),
+      'stop_times.txt': new TextEncoder().encode(stopTimes.join('\n')),
+      'calendar.txt': new TextEncoder().encode('service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nweekday,1,1,1,1,1,1,1,20261001,20261231'),
+    }),
+    rail: parseGtfsTimetable({
+      'agency.txt': new TextEncoder().encode('agency_id,agency_name,agency_url,agency_timezone\na,National Rail,https://example.test,Europe/Kyiv'),
+      'routes.txt': new TextEncoder().encode('route_id,agency_id,route_short_name,route_long_name,route_type\nr,a,101,Long distance train,2'),
+      'stops.txt': new TextEncoder().encode([
+        'stop_id,stop_name,stop_lat,stop_lon',
+        'city_station,City Station,49.8700,24.0300',
+        'far_station,Far Station,50.4500,30.5200',
+      ].join('\n')),
+      'trips.txt': new TextEncoder().encode('route_id,service_id,trip_id,trip_headsign\nr,weekday,t1,Far Station'),
+      'stop_times.txt': new TextEncoder().encode([
+        'trip_id,arrival_time,departure_time,stop_id,stop_sequence,pickup_type,drop_off_type',
+        't1,10:00:00,10:00:00,city_station,1,0,0',
+        't1,16:30:00,16:30:00,far_station,2,0,0',
+      ].join('\n')),
+      'calendar.txt': new TextEncoder().encode('service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nweekday,1,1,1,1,1,1,1,20261001,20261231'),
+    }),
+  };
+};
+
+test('a dense city stop set cannot hide the railway station from endpoint access', () => {
+  const { city, rail } = denseCityRailFeed();
+  const timetable = mergeGtfsTimetables([
+    { providerId: 'city', providerName: 'City Tram', providerCity: 'Львів', feed: city },
+    { providerId: 'national', providerName: 'National Rail', providerCity: 'Україна', feed: rail },
+  ])!;
+  const result = findGtfsItinerariesWithStats(timetable, {
+    providerId: 'p1', providerName: 'Mixed',
+    origin: [24.0300, 49.8400] as [number, number],
+    destination: [30.5230, 50.4500] as [number, number],
+    earliestDeparture: new Date('2026-10-12T07:00:00+03:00'),
+    latestDeparture: new Date('2026-10-13T08:00:00+03:00'),
+    now: new Date('2026-10-08T00:00:00Z'),
+    maximumJourneySeconds: 24 * 60 * 60,
+    maximumTransfers: 2,
+    maximumAccessWalkingMeters: 15_000,
+    maximumEgressWalkingMeters: 15_000,
+  });
+  const railItineraries = result.itineraries.filter((itinerary) =>
+    itinerary.segments.some((segment) => segment.mode === 'RAIL'));
+  assert.ok(railItineraries.length >= 1,
+    'the station 4 km out must stay reachable behind 320 closer tram stops');
 });

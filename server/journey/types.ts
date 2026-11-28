@@ -68,7 +68,7 @@ export interface JourneyPreferences {
   allowScooter?: boolean;
   /** Stable mobility operator IDs; empty/undefined means no provider filter. */
   allowedProviderIds?: string[];
-  /** Per-mode rental provider filters; an absent mode means all verified providers for that mode. */
+  /** Per-mode rental provider filters; an absent mode uses the global filter, or all verified providers. */
   allowedProviderIdsByType?: Partial<Record<'bike' | 'scooter', string[]>>;
   blockedProviderIds?: string[];
   maxWalkToRentalMeters?: number;

@@ -183,8 +183,14 @@ describe('P0 — Auth Security Regressions & Verification Integrity (opt-in loca
       assert.equal(resetReqRes.status, 503);
       const knownAccountError = (await resetReqRes.json()).error;
       assert.equal(knownAccountError.code, 'password_recovery_unavailable');
+      assert.equal(knownAccountError.message, 'Відновлення пароля тимчасово недоступне. Сервіс надсилання електронної пошти не налаштований.');
 
-      // Enumeration protection: an unknown address receives the same unavailable contract.
+      const tokenCountAfter = await pool.query<{ count: number }>(
+        'SELECT count(*)::int AS count FROM password_reset_tokens WHERE user_id = $1', [userId],
+      );
+      assert.equal(tokenCountAfter.rows[0]?.count, tokenCountBefore.rows[0]?.count,
+        'must not create unusable reset tokens when no email delivery adapter exists');
+
       const unknownRes = await fetch(`${apiUrl}/api/v1/auth/password-reset/request`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -193,12 +199,8 @@ describe('P0 — Auth Security Regressions & Verification Integrity (opt-in loca
       assert.equal(unknownRes.status, 503);
       const unknownAccountError = (await unknownRes.json()).error;
       assert.equal(unknownAccountError.code, knownAccountError.code);
-
-      const tokenCountAfter = await pool.query<{ count: number }>(
-        'SELECT count(*)::int AS count FROM password_reset_tokens WHERE user_id = $1', [userId],
-      );
-      assert.equal(tokenCountAfter.rows[0]?.count, tokenCountBefore.rows[0]?.count,
-        'must not create unusable reset tokens when no email delivery adapter exists');
+      assert.equal(unknownAccountError.message, knownAccountError.message,
+        'must return identical copy to prevent email enumeration');
     } finally {
       if (userId) {
         await pool.query('DELETE FROM password_reset_tokens WHERE user_id = $1', [userId]);
