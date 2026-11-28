@@ -49,7 +49,7 @@ export interface GtfsWorkerDiagnostics {
   groupCacheEntries: number;
 }
 
-interface SearchResult {
+export interface GtfsWorkerSearchResult {
   descriptors: GtfsWorkerGroup[];
   errors: Array<{ providerId?: string; name: string; kind: 'schedule' | 'realtime'; detail?: string }>;
   searches: Array<GtfsItinerarySearchResult & { groupId: string }>;
@@ -100,8 +100,8 @@ export class GtfsSearchWorkerClient {
     }
   }
 
-  async search(input: GtfsItinerarySearchInput, providers: GtfsWorkerProvider[], metro?: GtfsWorkerMetroSources): Promise<SearchResult> {
-    return this.enqueue<SearchResult>({ type: 'search', input, providers, ...(metro ? { metro } : {}) });
+  async search(input: GtfsItinerarySearchInput, providers: GtfsWorkerProvider[], metro?: GtfsWorkerMetroSources): Promise<GtfsWorkerSearchResult> {
+    return this.enqueue<GtfsWorkerSearchResult>({ type: 'search', input, providers, ...(metro ? { metro } : {}) });
   }
 
   async searchGroup(groupId: string, input: GtfsItinerarySearchInput): Promise<GtfsItinerarySearchResult> {

@@ -86,6 +86,7 @@ export function effectiveWalkingReachMeters(baseMeters: number, maxWalkingMeters
 }
 const MINIMUM_INTERCITY_TRANSFER_BUFFER_SECONDS = 600;
 const MINIMUM_SUBURBAN_TRANSFER_BUFFER_SECONDS = 300;
+const MAX_EGRESS_SPILL_SECONDS = 4 * 60 * 60;
 const MAX_INTERCHANGE_RIDE_SECONDS = 12 * 60 * 60;
 const MAX_IMPLICIT_INTERMODAL_STATION_WALK_METERS = 150;
 const isNamedRailwayStation = (name: string) => /(?:залізничн\p{L}*|вокзал\p{L}*|двірцев\p{L}*|пасажирськ\p{L}*|підзамч\p{L}*|дарниц\p{L}*|автовокзал\p{L}*|автостанці\p{L}*|\bас[- ]?\d+\b|railway station|train station|bus station|bus terminal)/u.test(
@@ -4182,6 +4183,7 @@ function findGtfsItinerariesAtWalkingReachWithStats(
     // 23 h 50 min intercity arrival was discarded over a 12-minute walk.
     const vehicleArrivalSeconds = Math.ceil((last.arrivalAt.getTime() - departureAt.getTime()) / 1000);
     if (vehicleArrivalSeconds > maximumJourneySeconds) return;
+    if (durationSeconds > maximumJourneySeconds + MAX_EGRESS_SPILL_SECONDS) return;
     const initialWaitSeconds = Math.max(0, Math.ceil((first.departureAt.getTime()
       - departureAt.getTime() - walkingSeconds(accessMeters) * 1000) / 1000));
     const transferWaitingSeconds = path.slice(1).reduce((total, segment, index) => {

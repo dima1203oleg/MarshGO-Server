@@ -28,6 +28,7 @@ import { priceStatusFor, scaleGtfsFareForPassengers } from './journey/gtfsFares'
 import { scaleCashFareForPassengers } from './mobility/transportTariffs';
 import { cachedGtfsTimetable, DEFAULT_MAX_ACCESS_WALKING_METERS, DEFAULT_MAX_EGRESS_WALKING_METERS, DEFAULT_MAX_TRANSFER_WALKING_METERS, DEFAULT_MINIMUM_TRANSFER_BUFFER_SECONDS, effectiveGtfsSourceFreshAt, effectiveWalkingReachMeters, MAX_PREFERENCE_WALKING_RADIUS_METERS, resolveTransitCandidateBudget, summarizeGtfsWalkReach, MAX_GTFS_TRANSFERS, maximumGtfsWaitWithinJourney, selectGtfsCandidatesForCrossProviderSearch, type GtfsItinerary, type GtfsItinerarySearchTruncation, type GtfsTimetableFeed, type TransitJourneyMode } from './journey/gtfsTimetable';
 import { gtfsSearchWorker, type GtfsWorkerMetroSources, type GtfsWorkerGroup } from './journey/gtfsSearchWorkerClient';
+import { searchGtfsWithNationalFallback } from './journey/longDistanceGtfsFallback';
 import { applyRoutedWalkingPaths, createWalkingRejectionReasons, createWalkingRouteBudget, hasPedestrianRouterCoverage, routePedestrianPath, STREET_WALKING_DETOUR_ALLOWANCE, walkingEndpointFor, walkingRouteCandidateBatchSize, walkingRoutingConfiguredFor, walkingRoutingEnabled, type WalkingRoutedItinerary } from './journey/walkingRoutes';
 import { enrichMicromobilityLegGeometry } from './journey/micromobilityGeometry';
 import { routeBicyclePath } from './journey/bicycleRoutes';
@@ -84,11 +85,6 @@ import {
 } from './objectStorage';
 import { createPartnerPlatformRouter } from './partner/router';
 
-// A nationwide long-distance query may only connect on the next service day and
-// may need the sparse national feeds on their own; both bounds live here so the
-// fallback search and its tests read the same numbers.
-const LONG_DISTANCE_FALLBACK_HORIZON_SECONDS = 36 * 60 * 60;
-const LONG_DISTANCE_FALLBACK_MIN_METERS = 300_000;
 const app = express();
 const eventLoopDelay = monitorEventLoopDelay({ resolution: 20 });
 eventLoopDelay.enable();
@@ -3477,38 +3473,22 @@ app.post('/api/v1/journeys/search', requireAuth, asyncHandler(async (req, res) =
     feedUrl: provider.feed_url, ...(provider.realtime_url ? { realtimeUrl: provider.realtime_url } : {}) }));
   try {
     if (shouldRunWorkerSearch) {
-      gtfsWorkerSearch = await gtfsSearchWorker.search(gtfsSearchInput, gtfsWorkerProviders, metroSources);
-      // A long intercity timetable may only be reachable on the next service day:
-      // the earliest departure inside 24 h can be a connection that the 24 h
-      // journey horizon still cuts off, and a nationwide rail query can exhaust
-      // the shared segment budget before its sparse long-distance trips are
-      // admitted. Retry once, with national feeds only and a 36 h window, when
-      // the first pass produced nothing at all — an answered corridor never pays
-      // for a second search, and city feeds cannot multiply the retry graph.
-      const primaryItineraryCount = gtfsWorkerSearch.searches.reduce((total, entry) => total + entry.itineraries.length, 0);
-      if (!transitSearchFailed && primaryItineraryCount === 0 && routeDistanceMeters >= LONG_DISTANCE_FALLBACK_MIN_METERS) {
-        const nationalProviders = gtfsWorkerProviders.filter((provider) => {
-          const source = eligibleGtfsProviders.find((item) => item.id === provider.id);
-          const box = source?.last_report?.bbox;
-          return Boolean(box && (box[2] - box[0] > 3 || box[3] - box[1] > 3));
-        });
-        if (nationalProviders.length) {
-          const fallbackInput = {
-            ...gtfsSearchInput,
-            latestDeparture: new Date(search.departureAt.getTime() + LONG_DISTANCE_FALLBACK_HORIZON_SECONDS * 1000),
-            maximumJourneySeconds: LONG_DISTANCE_FALLBACK_HORIZON_SECONDS,
-            maximumWaitSeconds: LONG_DISTANCE_FALLBACK_HORIZON_SECONDS,
-          };
-          const fallback = await gtfsSearchWorker.search(fallbackInput, nationalProviders, metroSources);
-          if (fallback.searches.some((entry) => entry.itineraries.length > 0)) {
-            gtfsWorkerSearch = {
-              descriptors: fallback.descriptors,
-              errors: [...gtfsWorkerSearch.errors, ...fallback.errors],
-              searches: fallback.searches,
-            };
-          }
-        }
-      }
+      gtfsWorkerSearch = await searchGtfsWithNationalFallback({
+        input: gtfsSearchInput,
+        providers: gtfsWorkerProviders,
+        providerCoverage: eligibleGtfsProviders,
+        routeDistanceMeters,
+        metro: metroSources,
+        search: (input, providers, metro) => gtfsSearchWorker.search(input, providers, metro),
+        onFallbackError: (error) => console.log(JSON.stringify({
+          level: 'warn',
+          event: 'journey.transit_fallback_failed',
+          errorName: error instanceof Error ? error.name : 'unknown',
+          errorMessage: error instanceof Error ? error.message : String(error),
+          providers: eligibleGtfsProviders.length,
+          routeDistanceMeters,
+        })),
+      });
     }
   } catch (error) {
     // The worker rejecting means no transit provider was searched at all; the corridor says

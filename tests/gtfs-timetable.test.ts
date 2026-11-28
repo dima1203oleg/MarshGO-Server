@@ -4066,6 +4066,17 @@ test('a ride inside the horizon survives a trailing walk that spills just past i
     'the vehicle arrives inside the horizon; only the trailing walk crosses it');
 });
 
+test('endpoint walking rejects a radius beyond the intercity budget', () => {
+  assert.throws(() => findGtfsItinerariesWithStats(feed(), {
+    providerId: 'p1', providerName: 'Test Rail',
+    origin: [24.0201, 49.8401] as [number, number],
+    destination: [24.0301, 49.8501] as [number, number],
+    earliestDeparture: new Date('2026-10-12T04:00:00Z'), latestDeparture: new Date('2026-10-12T06:00:00Z'),
+    now: new Date('2026-10-08T00:00:00Z'), maximumTransfers: 0,
+    maximumAccessWalkingMeters: 40_000, maximumEgressWalkingMeters: 1_000,
+  }), /bounds are invalid/, 'walk-shed stays capped at the intercity endpoint budget');
+});
+
 function longRideFeed() {
   // A single overnight train: boarding 22:10 and alighting 17:15 next day is an
   // 19 h 05 m ride, which Ukrainian long-distance rail regularly exceeds.
