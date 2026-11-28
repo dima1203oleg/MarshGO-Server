@@ -32,7 +32,7 @@ const MERGED_FEED_CACHE_TTL_MS = 60_000;
 const MAX_MERGED_FEED_CACHE_ENTRIES = 2;
 const MAX_DIRECT_STOPS_PER_SIDE = 20;
 const MAX_NEAREST_STOPS_PER_SIDE = 20;
-const MAX_STOPS_PER_SIDE = 56;
+const MAX_ROUTE_PATTERN_CANDIDATE_STOPS = 300;
 const MAX_STOPS_PER_ROUTE_PATTERN = 8;
 const EARTH_RADIUS_M = 6_371_000;
 const MAX_ROUTE_GEOMETRY_POINTS = 500;
@@ -86,6 +86,7 @@ export function effectiveWalkingReachMeters(baseMeters: number, maxWalkingMeters
 }
 const MINIMUM_INTERCITY_TRANSFER_BUFFER_SECONDS = 600;
 const MINIMUM_SUBURBAN_TRANSFER_BUFFER_SECONDS = 300;
+const MAX_INTERCHANGE_RIDE_SECONDS = 12 * 60 * 60;
 const MAX_IMPLICIT_INTERMODAL_STATION_WALK_METERS = 150;
 const isNamedRailwayStation = (name: string) => /(?:залізничн\p{L}*|вокзал\p{L}*|двірцев\p{L}*|пасажирськ\p{L}*|підзамч\p{L}*|дарниц\p{L}*|автовокзал\p{L}*|автостанці\p{L}*|\bас[- ]?\d+\b|railway station|train station|bus station|bus terminal)/u.test(
   name.normalize('NFKC').toLocaleLowerCase('uk-UA').replace(/[^\p{L}\p{N}]+/gu, ' ').trim(),
@@ -2032,7 +2033,8 @@ export function visitTripInstanceLegs(
       if (!toEvent.canAlight || to.arrivalSeconds < from.departureSeconds
         || !toEvent.scheduledArrivalAt || !toEvent.arrivalAt
         || toEvent.arrivalAt < departureAt || toEvent.arrivalAt > options.journeyEnd
-        || toEvent.arrivalAt.getTime() - departureAt.getTime() > 12 * 60 * 60_000
+        || (toEvent.arrivalAt.getTime() - departureAt.getTime() > MAX_INTERCHANGE_RIDE_SECONDS * 1000
+          && !isQueryDestination)
         || !options.canBelongToDirectOnlyJourney(from.stopId, to.stopId)) continue;
       onLeg(fromCursor, toCursor, fromEvent, toEvent);
     }
@@ -2081,7 +2083,8 @@ export function* materializeTripInstanceLegs(
       if (!toEvent.canAlight || to.arrivalSeconds < from.departureSeconds
         || !toEvent.scheduledArrivalAt || !toEvent.arrivalAt
         || toEvent.arrivalAt < departureAt || toEvent.arrivalAt > options.journeyEnd
-        || toEvent.arrivalAt.getTime() - departureAt.getTime() > 12 * 60 * 60_000
+        || (toEvent.arrivalAt.getTime() - departureAt.getTime() > MAX_INTERCHANGE_RIDE_SECONDS * 1000
+          && !isQueryDestination)
         || !options.canBelongToDirectOnlyJourney(from.stopId, to.stopId)) continue;
       yield { kind: 'leg', fromCursor, toCursor, fromEvent, toEvent };
     }
@@ -2178,14 +2181,14 @@ export function applyGtfsRealtimeOverlay(
   feed: GtfsTimetableFeed,
   segments: readonly GtfsDirectJourney[],
   shapeIndexes: readonly GtfsCandidateShapeIndex[],
-  bounds: { earliestDeparture: Date; journeyEnd: Date },
+  bounds: { earliestDeparture: Date; journeyEnd: Date; destinationStopIds?: ReadonlySet<string> },
 ): { segments: GtfsDirectJourney[]; shapeIndexes: GtfsCandidateShapeIndex[]; counts: GtfsRealtimeOverlayCounts } {
   const counts: GtfsRealtimeOverlayCounts = { cancellations: 0, skips: 0, delays: 0, outOfWindow: 0, unattributable: 0 };
   const updates = feed.realtimeTripUpdates;
   if (!updates || updates.size === 0) return { segments: [...segments], shapeIndexes: [...shapeIndexes], counts };
   const earliestMs = bounds.earliestDeparture.getTime();
   const journeyEndMs = bounds.journeyEnd.getTime();
-  const maximumRideMs = 12 * 60 * 60_000;
+  const maximumRideMs = MAX_INTERCHANGE_RIDE_SECONDS * 1000;
   type DatedInstance = { stops: DatedTripStop[]; update: GtfsRealtimeTripUpdate; updatedPrefix: Int32Array };
   const datedInstances = new Map<string, DatedInstance | null>();
   const datedInstance = (tripId: string, serviceDate: string): DatedInstance | null => {
@@ -2241,7 +2244,8 @@ export function applyGtfsRealtimeOverlay(
     const arrivalAt = toStop.arrivalAt;
     if (departureAt.getTime() < earliestMs || departureAt.getTime() > journeyEndMs
       || arrivalAt.getTime() < departureAt.getTime() || arrivalAt.getTime() > journeyEndMs
-      || arrivalAt.getTime() - departureAt.getTime() > maximumRideMs) {
+      || (arrivalAt.getTime() - departureAt.getTime() > maximumRideMs
+        && !bounds.destinationStopIds?.has(toStop.stopId))) {
       counts.outOfWindow++;
       continue;
     }
@@ -2645,12 +2649,13 @@ function findGtfsItinerariesAtWalkingReachWithStats(
       }
     }
 
-    for (const item of ranked) {
+    const routePatternWindow = Math.min(ranked.length, MAX_ROUTE_PATTERN_CANDIDATE_STOPS);
+    for (let index = 0; index < routePatternWindow; index += 1) {
+      const item = ranked[index]!;
       if (selected.has(item.stop.id)) continue;
       const addsRoutePatternCoverage = [...routePatternsAtStop(item.stop.id)]
         .some((pattern) => (selectedByRoutePattern.get(pattern) ?? 0) < MAX_STOPS_PER_ROUTE_PATTERN);
       if (!addsRoutePatternCoverage) continue;
-      if (selected.size >= MAX_STOPS_PER_SIDE) { stopSelectionTruncated = true; break; }
       addSelected(item);
     }
     // An omitted stop can change access time, departure choice, or transfer
@@ -3101,7 +3106,8 @@ function findGtfsItinerariesAtWalkingReachWithStats(
             if (!toEvent.canAlight || to.arrivalSeconds < from.departureSeconds) continue;
             const arrivalAt = toEvent.arrivalAt;
             if (!arrivalAt || arrivalAt < departureAt || arrivalAt > journeyEnd
-              || arrivalAt.getTime() - departureAt.getTime() > 12 * 60 * 60_000) continue;
+              || (arrivalAt.getTime() - departureAt.getTime() > MAX_INTERCHANGE_RIDE_SECONDS * 1000
+                && !destinationStopIds.has(to.stopId))) continue;
             if (!canBelongToDirectOnlyJourney(from.stopId, to.stopId)) continue;
             if (originStopIds.has(from.stopId) && interchangeStopIds.has(to.stopId)) {
               const fromStop = feed.stops.get(from.stopId);
@@ -3854,7 +3860,7 @@ function findGtfsItinerariesAtWalkingReachWithStats(
   // idempotent, so it never changes a fresh graph but always re-times, drops or
   // cancels the segments of a restored one to the current snapshot.
   const realtimeOverlay = applyGtfsRealtimeOverlay(feed, segments, segmentShapeIndexes, {
-    earliestDeparture: input.earliestDeparture, journeyEnd,
+    earliestDeparture: input.earliestDeparture, journeyEnd, destinationStopIds,
   });
   segments = realtimeOverlay.segments;
   segmentShapeIndexes = realtimeOverlay.shapeIndexes;
