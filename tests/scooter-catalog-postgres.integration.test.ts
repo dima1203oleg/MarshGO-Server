@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { Pool } from 'pg';
 
-const databaseUrl = process.env.API_TEST_DATABASE_URL;
+const databaseUrl = process.env.SCOOTER_CATALOG_TEST_DATABASE_URL;
 if (databaseUrl && !['127.0.0.1', 'localhost', '::1'].includes(new URL(databaseUrl).hostname)) {
   throw new Error('Scooter catalog PostgreSQL tests are restricted to a loopback database');
 }
