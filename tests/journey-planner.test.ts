@@ -83,7 +83,7 @@ test('preserves unknown price and ranks a faster connected itinerary ahead of a 
   assert.equal(routes[1].priceMinor, 10000);
 });
 
-test('CHEAPEST excludes unknown-fare paths and is empty when no comparable fare exists', () => {
+test('CHEAPEST keeps unknown fares after comparable fares without treating them as zero', () => {
   const known = option('known', 'A', 'B', 0, 3600, 5000);
   const unknown = option('unknown', 'A', 'B', 0, 3000, 0);
   unknown.priceMinor = null;
@@ -94,8 +94,11 @@ test('CHEAPEST excludes unknown-fare paths and is empty when no comparable fare 
     strategy: 'CHEAPEST' as const, connections: new Map<string, RouteConnection>(), minimumTransferBufferSeconds: 0,
   };
 
-  assert.deepEqual(planJourneys(input).map((route) => route.legs[0]?.id), ['known']);
-  assert.deepEqual(planJourneys({ ...input, options: [unknown] }), []);
+  const routes = planJourneys(input);
+  assert.deepEqual(routes.map((route) => route.legs[0]?.id), ['known', 'unknown']);
+  assert.equal(routes[0]!.priceMinor, 5000);
+  assert.equal(routes[1]!.priceMinor, null);
+  assert.deepEqual(planJourneys({ ...input, options: [unknown] }).map((route) => route.priceMinor), [null]);
 });
 
 test('does not continue past the requested destination to append extra legs', () => {

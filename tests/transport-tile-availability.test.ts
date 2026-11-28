@@ -94,8 +94,8 @@ describe('transport tile availability is decided by validated feed counts', () =
 
   it('only advertises taxi and carsharing operators that come from the connected provider registry', () => {
     const registryProviders = [
-      row({ name: 'Uklon', provider_type: 'taxi', source_type: 'rest', last_report: { bbox: kyivBox } }),
-      row({ name: 'Getmancar', provider_type: 'carsharing', source_type: 'gbfs', last_report: { bbox: kyivBox } }),
+      row({ name: 'Uklon', provider_type: 'taxi', source_type: 'rest', last_report: { counts: { quotes_taxi: 1 }, bbox: kyivBox } }),
+      row({ name: 'Getmancar', provider_type: 'carsharing', source_type: 'gbfs', last_report: { counts: { vehicles_carsharing: 1 }, bbox: kyivBox } }),
     ];
     assert.deepEqual(selectTileProviders({ tile: tileOf('taxi'), rows: registryProviders, ...kyiv }).map(({ name }) => name), ['Uklon']);
     assert.deepEqual(selectTileProviders({ tile: tileOf('carsharing'), rows: registryProviders, ...kyiv }).map(({ name }) => name), ['Getmancar']);
