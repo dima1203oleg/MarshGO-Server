@@ -107,6 +107,21 @@ export function maximumGtfsWaitWithinJourney(maximumJourneySeconds: number,
   return Math.min(maximumJourneySeconds, configuredMaximumWaitSeconds);
 }
 
+export interface GtfsStopTime {
+  stopId: string;
+  sequence: number;
+  arrivalSeconds: number;
+  departureSeconds: number;
+  pickupType: number;
+  dropOffType: number;
+  sourceStopId?: string;
+  sourceParentStationId?: string;
+  sourceStopName?: string;
+  sourceStopCoordinates?: [number, number];
+  sourceZoneId?: string;
+  interpolated?: true;
+}
+
 export interface GtfsTimetableFeed {
   fetchedAt: Date;
   timezone: string;
@@ -118,7 +133,7 @@ export interface GtfsTimetableFeed {
   trips: Map<string, { routeId: string; serviceId: string; headsign: string; shapeId?: string; directionId?: string }>;
   /** Actual GTFS shape coordinates, keyed by the feed's shape_id. */
   shapes?: Map<string, Array<[number, number]>>;
-  stopTimes: Map<string, Array<{ stopId: string; sequence: number; arrivalSeconds: number; departureSeconds: number; pickupType: number; dropOffType: number; sourceStopId?: string; sourceParentStationId?: string; sourceStopName?: string; sourceStopCoordinates?: [number, number]; sourceZoneId?: string }>>;
+  stopTimes: Map<string, GtfsStopTime[]>;
   stopTimesByStop: Map<string, Array<{ tripId: string; index: number }>>;
   transfers?: GtfsTransferRule[];
   pathways?: GtfsPathway[];
@@ -199,7 +214,7 @@ export interface GtfsDirectJourney {
   /** Metres ridden, summed along that shape; absent when the feed has no usable shape. */
   shapeDistanceMeters?: number;
   /** Timed stop calls copied from this exact GTFS trip segment. */
-  stops?: Array<{ id: string; name: string; coordinates: [number, number]; arrivalAt: string; departureAt: string; pickupType: number; dropOffType: number; skipped?: boolean }>;
+  stops?: Array<{ id: string; name: string; coordinates: [number, number]; arrivalAt: string; departureAt: string; pickupType: number; dropOffType: number; skipped?: boolean; timeApproximate?: true }>;
   realtimeUpdatedAt?: Date;
   originZoneId?: string;
   destinationZoneId?: string;
@@ -1000,19 +1015,21 @@ export function parseGtfsTimetable(files: Record<string, Uint8Array>, fetchedAt 
     points.sort((a, b) => a.sequence - b.sequence).map(({ coordinates }) => coordinates),
   ]));
 
-  const stopTimes: GtfsTimetableFeed['stopTimes'] = new Map();
+  type PendingStopTime = Omit<GtfsStopTime, 'arrivalSeconds' | 'departureSeconds' | 'interpolated'> & {
+    arrivalSeconds: number | null;
+    departureSeconds: number | null;
+  };
+  const pendingStopTimes = new Map<string, PendingStopTime[]>();
   for (const row of csvRows(text('stop_times.txt'))) {
     if (!trips.has(row.trip_id) || !stops.has(row.stop_id)) continue;
     const declaredArrival = gtfsTime(row.arrival_time), declaredDeparture = gtfsTime(row.departure_time);
     // GTFS leaves arrival_time off the first stop and departure_time off the last,
-    // and Dozor feeds also omit departure_time at pass-through stops. Requiring
-    // both silently dropped 90 % of those stop calls, so most stops were
-    // unroutable and legs reported only the board/alight pair. Treat the missing
-    // side as the same time point instead of discarding the stop.
-    if (declaredArrival === null && declaredDeparture === null) continue;
-    const arrivalSeconds = declaredArrival ?? declaredDeparture as number;
-    const departureSeconds = declaredDeparture ?? declaredArrival as number;
-    const list = stopTimes.get(row.trip_id) ?? [];
+    // and Dozor feeds also omit departure_time at pass-through stops. Treat the
+    // missing side as the same time point instead of discarding the stop.
+    if (declaredArrival === null && declaredDeparture === null && row.timepoint?.trim() !== '0') continue;
+    const arrivalSeconds = declaredArrival ?? declaredDeparture;
+    const departureSeconds = declaredDeparture ?? declaredArrival;
+    const list = pendingStopTimes.get(row.trip_id) ?? [];
     const sourceStop = stops.get(row.stop_id);
     list.push({ stopId: row.stop_id, sourceStopId: row.stop_id,
       ...(sourceStop?.parentStation ? { sourceParentStationId: sourceStop.parentStation } : {}),
@@ -1020,9 +1037,48 @@ export function parseGtfsTimetable(files: Record<string, Uint8Array>, fetchedAt 
       pickupType: integer(row.pickup_type), dropOffType: integer(row.drop_off_type),
       ...(sourceStop ? { sourceStopName: sourceStop.name, sourceStopCoordinates: [sourceStop.lon, sourceStop.lat] as [number, number],
         ...(sourceStop.zoneId ? { sourceZoneId: sourceStop.zoneId } : {}) } : {}) });
-    stopTimes.set(row.trip_id, list);
+    pendingStopTimes.set(row.trip_id, list);
   }
-  for (const list of stopTimes.values()) list.sort((a, b) => a.sequence - b.sequence);
+  const stopTimes: GtfsTimetableFeed['stopTimes'] = new Map();
+  // A timepoint=0 call without published times is usable only when both neighbors bound it.
+  for (const [tripId, list] of pendingStopTimes) {
+    list.sort((a, b) => a.sequence - b.sequence);
+    const nextAnchors = new Int32Array(list.length);
+    let nextAnchor = -1;
+    for (let index = list.length - 1; index >= 0; index--) {
+      nextAnchors[index] = nextAnchor;
+      const call = list[index]!;
+      if (call.arrivalSeconds !== null && call.departureSeconds !== null) nextAnchor = index;
+    }
+    const completed: GtfsStopTime[] = [];
+    let previousAnchor = -1;
+    for (let index = 0; index < list.length; index++) {
+      const call = list[index]!;
+      const { arrivalSeconds, departureSeconds, ...source } = call;
+      if (arrivalSeconds !== null && departureSeconds !== null) {
+        completed.push({ ...source, arrivalSeconds, departureSeconds });
+        previousAnchor = index;
+        continue;
+      }
+      const before = previousAnchor >= 0 ? list[previousAnchor] : undefined;
+      const afterIndex = nextAnchors[index]!;
+      const after = afterIndex >= 0 ? list[afterIndex] : undefined;
+      if (!before || !after) continue;
+      const beforeArrival = before.arrivalSeconds ?? before.departureSeconds;
+      const beforeDeparture = before.departureSeconds ?? before.arrivalSeconds;
+      const afterArrival = after.arrivalSeconds ?? after.departureSeconds;
+      const afterDeparture = after.departureSeconds ?? after.arrivalSeconds;
+      if (beforeArrival === null || beforeDeparture === null || afterArrival === null || afterDeparture === null
+        || afterArrival < beforeArrival || afterDeparture < beforeDeparture) continue;
+      const ratio = (index - previousAnchor) / (afterIndex - previousAnchor);
+      completed.push({ ...source,
+        arrivalSeconds: Math.round(beforeArrival + (afterArrival - beforeArrival) * ratio),
+        departureSeconds: Math.round(beforeDeparture + (afterDeparture - beforeDeparture) * ratio),
+        interpolated: true,
+      });
+    }
+    if (completed.length > 0) stopTimes.set(tripId, completed);
+  }
   for (const [tripId, trip] of trips) {
     if (!trip.headsign) {
       const list = stopTimes.get(tripId);
@@ -1488,6 +1544,7 @@ export function gtfsFeedContentFingerprint(feed: GtfsTimetableFeed): string {
       schedule = fingerprintNumber(schedule, time.sequence);
       schedule = fingerprintNumber(schedule, time.arrivalSeconds);
       schedule = fingerprintNumber(schedule, time.departureSeconds);
+      schedule = fingerprintNumber(schedule, time.interpolated ? 1 : 0);
       schedule = fingerprintNumber(schedule, time.pickupType);
       schedule = fingerprintNumber(schedule, time.dropOffType);
       schedule = fingerprintNumber(schedule, (time.sourceStopCoordinates?.[0] ?? 0) * 100_000 | 0);
@@ -2105,7 +2162,8 @@ function stopCallsForTrip(feed: GtfsTimetableFeed, tripId: string, fromIndex: nu
       coordinates: call.sourceStopCoordinates ?? [stop.lon, stop.lat] as [number, number],
       arrivalAt: arrivalAt.toISOString(), departureAt: departureAt.toISOString(),
       pickupType: datedStop?.skipped ? 1 : call.pickupType, dropOffType: datedStop?.skipped ? 1 : call.dropOffType,
-      ...(datedStop?.skipped ? { skipped: true } : {}) }];
+      ...(datedStop?.skipped ? { skipped: true } : {}),
+      ...(call.interpolated ? { timeApproximate: true as const } : {}) }];
   });
 }
 
