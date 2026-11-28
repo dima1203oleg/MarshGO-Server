@@ -28,15 +28,40 @@ test('Kyiv metro scope remains restricted to Kyiv metro catalog entries', () => 
   assert.ok(selected.every((entry) => entry.city === 'Київ' && entry.name.toLocaleLowerCase('uk-UA').includes('метро')));
 });
 
-test('Kyiv marshrutka geometry uses the official production HTTPS ArcGIS layer and stays geometry-only', () => {
-  const source = kyivOpenDataCatalog.find((entry) => entry.name.includes('маршрутки'));
-  assert.ok(source);
-  assert.equal(source.sourceType, 'geojson');
-  assert.equal(source.access, 'open');
-  assert.equal(new URL(source.feedUrl).hostname, 'gisserver.kyivcity.gov.ua');
-  assert.match(new URL(source.feedUrl).pathname, /transport_public\/MapServer\/1\/query$/);
-  assert.match(source.coverage, /без realtime, розкладу та бронювання/);
+test('Kyiv official ArcGIS sources use the validated production host and current layer mapping', () => {
+  const base = 'https://gis.kyivcity.gov.ua/server/rest/services/KYIV_API/transport_public/FeatureServer';
+  const expectedLayers = [
+    ['перший/останній поїзд', 20, 'json'],
+    ['інтервали руху', 19, 'json'],
+    ['пересадкові вузли', 18, 'json'],
+    ['години роботи станцій', 21, 'json'],
+    ['маршрутки', 1, 'geojson'],
+    ['геометрія ліній', 5, 'geojson'],
+    ['метро (станції)', 4, 'geojson'],
+  ] as const;
+  for (const [name, layer, format] of expectedLayers) {
+    const source = kyivOpenDataCatalog.find((entry) => entry.name.includes(name));
+    assert.ok(source, `missing Kyiv source ${name}`);
+    const url = new URL(source.feedUrl);
+    assert.equal(url.origin + url.pathname, `${base}/${layer}/query`);
+    assert.equal(url.searchParams.get('where'), '1=1');
+    assert.equal(url.searchParams.get('outFields'), '*');
+    assert.equal(url.searchParams.get('f'), format);
+    assert.equal(url.searchParams.get('returnGeometry'), format === 'geojson' ? 'true' : 'false');
+    if (format === 'geojson') assert.equal(url.searchParams.get('outSR'), '4326');
+    if (name === 'маршрутки') {
+      assert.equal(source.sourceType, 'geojson');
+      assert.equal(source.access, 'open');
+      assert.match(source.coverage, /без realtime, розкладу та бронювання/);
+    } else if (name !== 'геометрія ліній') {
+      assert.equal(source.sourceType, name === 'метро (станції)' ? 'geojson' : 'rest');
+    }
+  }
+  assert.ok(kyivOpenDataCatalog.filter((entry) => entry.name.includes('метро')).every((entry) =>
+    new URL(entry.feedUrl).hostname === 'gis.kyivcity.gov.ua'));
+});
 
+test('Zelectra remains a GBFS scooter source', () => {
   const scooter = ukraineCatalog.find((entry) => entry.name.includes('Zelectra'));
   assert.ok(scooter);
   assert.equal(scooter.sourceType, 'gbfs');
