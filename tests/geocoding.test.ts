@@ -383,6 +383,23 @@ describe('Nominatim-compatible place search adapter', () => {
     server = undefined;
   });
 
+  it('classifies the public Photon policy refusal as misconfigured without a network request', async (t) => {
+    let requests = 0;
+    t.mock.method(globalThis, 'fetch', async () => {
+      requests++;
+      throw new Error('the policy refusal must be classified before any request');
+    });
+    process.env.NODE_ENV = 'production';
+    process.env.GEOCODING_PROVIDER = 'photon';
+    process.env.GEOCODING_ENGINE_URL = 'https://photon.komoot.io/api/';
+    resetGeocoderReadinessCache();
+
+    const readiness = await probeGeocoder();
+    assert.equal(readiness.state, 'misconfigured');
+    assert.match(readiness.state === 'misconfigured' ? readiness.reason : '', /evaluation-only/i);
+    assert.equal(requests, 0);
+  });
+
   it('distinguishes an unreachable geocoder from a misconfigured one', async () => {
     process.env.NODE_ENV = 'test';
     process.env.GEOCODING_ENGINE_URL = 'http://127.0.0.1:1/search';
