@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_MAX_ACCESS_WALKING_METERS, DEFAULT_MAX_EGRESS_WALKING_METERS, DEFAULT_MAX_TRANSFER_WALKING_METERS, DEFAULT_MINIMUM_TRANSFER_BUFFER_SECONDS, MAX_PREFERENCE_WALKING_RADIUS_METERS, createGtfsTransferDecisionContext, eligibleTripInstanceStopEvents, findDirectGtfsJourneys, findGtfsItineraries, findGtfsItinerariesWithStats, findGtfsStopArrivals, maximumGtfsWaitWithinJourney, mergeGtfsTimetables, parseGtfsTimetable, rankGtfsItinerariesForCandidateSampling, retainGtfsBalancedObjectiveSample, sampleGtfsRouteChainCandidates, sampleGtfsTripChainCandidates, selectGtfsCandidatesForCrossProviderSearch, shouldOmitGtfsStopPairBeyondLocalWindow } from '../server/journey/gtfsTimetable';
+import { DEFAULT_MAX_ACCESS_WALKING_METERS, DEFAULT_MAX_EGRESS_WALKING_METERS, DEFAULT_MAX_TRANSFER_WALKING_METERS, DEFAULT_MINIMUM_TRANSFER_BUFFER_SECONDS, MAX_PREFERENCE_WALKING_RADIUS_METERS, applyGtfsRealtimeOverlay, createGtfsTransferDecisionContext, eligibleTripInstanceStopEvents, findDirectGtfsJourneys, findGtfsItineraries, findGtfsItinerariesWithStats, findGtfsStopArrivals, maximumGtfsWaitWithinJourney, mergeGtfsTimetables, parseGtfsTimetable, rankGtfsItinerariesForCandidateSampling, retainGtfsBalancedObjectiveSample, sampleGtfsRouteChainCandidates, sampleGtfsTripChainCandidates, selectGtfsCandidatesForCrossProviderSearch, shouldOmitGtfsStopPairBeyondLocalWindow } from '../server/journey/gtfsTimetable';
 import { scoreJourneys } from '../server/journey/scoring';
 import type { GtfsCandidateGraphSnapshot, GtfsDirectJourney, GtfsItinerary, GtfsTimetableFeed } from '../server/journey/gtfsTimetable';
 import { queryDirectedEventIndexPrototype, validateEventIndexCandidatesWithProductionTransfers } from './helpers/gtfs-event-label-prototype';
@@ -4106,6 +4106,28 @@ test('a 19 h ride that ends at the requested destination is not dropped by the i
   });
   assert.equal(result.itineraries.length, 1,
     'the leg alights at the query destination, so only the journey horizon bounds it');
+
+  const segment = result.itineraries[0]!.segments[0]!;
+  timetable.realtimeTripUpdates = new Map([['t1\u000020261012', {
+    tripId: 't1', startDate: '20261012', relationship: 'SCHEDULED',
+    stops: [{ stopSequence: 3, relationship: 'SCHEDULED', arrival: { delaySeconds: 60 } }],
+    updatedAt: new Date('2026-10-12T18:00:00Z'), feedTimestamp: new Date('2026-10-12T18:00:00Z'),
+  }]]);
+  const shapeIndex = {
+    tripId: segment.tripId, serviceDate: segment.serviceDate,
+    fromIndex: 0, toIndex: 2, fromStopId: segment.originStop.id, toStopId: segment.destinationStop.id,
+  };
+  const bounds = {
+    earliestDeparture: new Date('2026-10-12T20:00:00+03:00'),
+    journeyEnd: new Date('2026-10-14T08:00:00+03:00'),
+  };
+  const strictOverlay = applyGtfsRealtimeOverlay(timetable, [segment], [shapeIndex], bounds);
+  assert.equal(strictOverlay.segments.length, 0, 'direct overlay callers retain the strict interchange guard');
+  const destinationOverlay = applyGtfsRealtimeOverlay(timetable, [segment], [shapeIndex], {
+    ...bounds, destinationStopIds: new Set([segment.destinationStop.id]),
+  });
+  assert.equal(destinationOverlay.segments.length, 1, 'the search supplies destination identity to the realtime overlay');
+  assert.equal(destinationOverlay.counts.delays, 1);
 });
 
 test('the interchange ride guard still bounds a leg that merely passes an interchange', () => {

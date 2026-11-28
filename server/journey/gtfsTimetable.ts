@@ -2245,7 +2245,7 @@ export function applyGtfsRealtimeOverlay(
     if (departureAt.getTime() < earliestMs || departureAt.getTime() > journeyEndMs
       || arrivalAt.getTime() < departureAt.getTime() || arrivalAt.getTime() > journeyEndMs
       || (arrivalAt.getTime() - departureAt.getTime() > maximumRideMs
-        && !bounds.destinationStopIds?.has(toStop.stopId))) {
+        && !bounds.destinationStopIds?.has(segment.destinationStop.id))) {
       counts.outOfWindow++;
       continue;
     }
