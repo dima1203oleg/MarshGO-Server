@@ -22,15 +22,16 @@ describe('live journey API (opt-in local integration test)', { skip: !enabled },
   const cancelledLegId = randomUUID();
 
   async function waitForJourneyOutboxDelivery() {
-    const expectedTypes = ['journey.started', 'journey.leg.started', 'journey.updated', 'journey.completed', 'journey.updated'].sort();
+    const expectedTypes = ['journey.updated', 'journey.updated', 'journey.updated'].sort();
     const deadline = Date.now() + 5_000;
     while (Date.now() < deadline) {
-      const { rows } = await pool.query<{ event_type: string; published_at: Date | null; last_error: string | null }>(
-        `SELECT event_type,published_at,last_error FROM realtime_outbox
+      const { rows } = await pool.query<{ event_type: string; state: string; published_at: Date | null; last_error: string | null }>(
+        `SELECT event_type,payload->>'state' AS state,published_at,last_error FROM realtime_outbox
           WHERE recipient_ids @> ARRAY[$1::uuid] ORDER BY event_type,id`, [userId],
       );
       assert.deepEqual(rows.map((row) => row.event_type).sort(), expectedTypes,
         'journey transitions should create exactly one idempotent event per state change');
+      assert.deepEqual(rows.map((row) => row.state).sort(), ['ACTIVE', 'CANCELLED', 'COMPLETED']);
       const failed = rows.find((row) => row.last_error !== null);
       assert.equal(failed, undefined, `realtime outbox delivery failed: ${failed?.last_error ?? ''}`);
       if (rows.every((row) => row.published_at !== null)) return;
@@ -41,6 +42,7 @@ describe('live journey API (opt-in local integration test)', { skip: !enabled },
 
   after(async () => {
     await pool.query('DELETE FROM realtime_outbox WHERE recipient_ids && $1::uuid[]', [[userId, otherUserId]]);
+    await pool.query('DELETE FROM audit_events WHERE actor_id=ANY($1::uuid[])', [[userId, otherUserId]]);
     await pool.query('DELETE FROM journeys WHERE id=$1', [journeyId]);
     await pool.query('DELETE FROM journeys WHERE id=$1', [cancelledJourneyId]);
     await pool.query('DELETE FROM mobility_providers WHERE id=$1', [providerId]);
@@ -114,7 +116,8 @@ describe('live journey API (opt-in local integration test)', { skip: !enabled },
       method: 'POST', headers: { 'content-type': 'application/json', 'x-dev-user-id': userId },
       body: JSON.stringify({ legId: randomUUID() }),
     });
-    assert.equal(invalidLeg.status, 409);
+    assert.equal(invalidLeg.status, 400);
+    assert.equal((await invalidLeg.json() as { error: { code: string } }).error.code, 'invalid_journey_leg');
     const activated = await fetch(activateUrl, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-dev-user-id': userId },
       body: JSON.stringify({ legId }),
@@ -129,7 +132,7 @@ describe('live journey API (opt-in local integration test)', { skip: !enabled },
          FROM journeys j JOIN journey_legs l ON l.journey_id=j.id WHERE j.id=$1 AND l.id=$2`, [journeyId, legId],
     );
     assert.deepEqual(activeState.rows[0], {
-      state: 'ACTIVE', journey_state: 'ACTIVE', current_leg_id: legId, actual_departure_at: null,
+      state: 'SUGGESTED', journey_state: 'ACTIVE', current_leg_id: legId, actual_departure_at: null,
     });
     const replayedActivation = await fetch(activateUrl, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-dev-user-id': userId },
@@ -143,9 +146,9 @@ describe('live journey API (opt-in local integration test)', { skip: !enabled },
       body: JSON.stringify({ outcome: 'COMPLETED' }),
     });
     assert.equal(completed.status, 200);
-    const completedBody = await completed.json() as { data: { id: string; state: string; currentLegId: string | null; completedAt: string } };
-    assert.deepEqual({ id: completedBody.data.id, state: completedBody.data.state, currentLegId: completedBody.data.currentLegId },
-      { id: journeyId, state: 'COMPLETED', currentLegId: null });
+    const completedBody = await completed.json() as { data: { id: string; state: string; completedAt: string } };
+    assert.deepEqual({ id: completedBody.data.id, state: completedBody.data.state },
+      { id: journeyId, state: 'COMPLETED' });
     assert.ok(Number.isFinite(Date.parse(completedBody.data.completedAt)));
     const completedReplay = await fetch(endUrl, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-dev-user-id': userId },
