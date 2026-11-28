@@ -115,6 +115,37 @@ describe('runtime production configuration', () => {
     }));
   });
 
+  it('rejects malformed regional bicycle routing configuration', () => {
+    for (const value of ['{', '[]', '{}', '[null]', JSON.stringify([{ bbox: [23, 48, 25, 50], url: '' }])]) {
+      assert.throws(() => validateRuntimeConfig({ ...validProductionConfig, BIKING_ROUTING_URLS: value }), /BIKING_ROUTING_URLS/);
+    }
+  });
+
+  it('rejects invalid regional bicycle bbox and URL rules', () => {
+    for (const bbox of [[25, 48, 23, 50], [23, 50, 25, 48], [-181, 48, 25, 50], [23, 48, 181, 50], [23, -91, 25, 50], [23, 48, 25, 91]]) {
+      assert.throws(() => validateRuntimeConfig({
+        ...validProductionConfig,
+        BIKING_ROUTING_URLS: JSON.stringify([{ bbox, url: 'https://biking.example.com/route/v1/bike' }]),
+      }), /BIKING_ROUTING_URLS bbox must be ordered and within WGS84 bounds/);
+    }
+    for (const url of ['http://biking.example.com/route/v1/bike', 'http://pass@biking-router:5000/route/v1/bike', 'ftp://biking-router/route/v1/bike']) {
+      assert.throws(() => validateRuntimeConfig({
+        ...validProductionConfig,
+        BIKING_ROUTING_URLS: JSON.stringify([{ bbox: [23, 48, 25, 50], url }]),
+      }), /BIKING_ROUTING_URLS:/);
+    }
+  });
+
+  it('accepts verified regional bicycle graphs on HTTPS or the private network', () => {
+    assert.doesNotThrow(() => validateRuntimeConfig({
+      ...validProductionConfig,
+      BIKING_ROUTING_URLS: JSON.stringify([
+        { bbox: [23.6, 49.7, 24.3, 50.0], url: 'http://marshgo-bike-router:5000/route/v1/bike' },
+        { bbox: [30.2, 50.2, 31.0, 50.8], url: 'https://biking.example.com/route/v1/bike' },
+      ]),
+    }));
+  });
+
   it('rejects invalid regional pedestrian bbox rules', () => {
     for (const bbox of [[25, 48, 23, 50], [23, 50, 25, 48], [-181, 48, 25, 50], [23, 48, 181, 50], [23, -91, 25, 50], [23, 48, 25, 91]]) {
       assert.throws(() => validateRuntimeConfig({

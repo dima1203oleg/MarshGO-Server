@@ -65,12 +65,8 @@ function validateProductionGeocoder(environment: RuntimeEnvironment): void {
   }
 }
 
-/**
- * A pedestrian graph MARSHGO operates itself is reached over the private
- * container network, where routing is the edge proxy's job. Every other
- * hostname still has to speak HTTPS, and credentials never belong in a URL.
- */
-function requireWalkingRoutingUrl(environment: RuntimeEnvironment, name: string): void {
+/** A regional MARSHGO-operated graph may use the private network or HTTPS, never embedded credentials. */
+function requireRegionalRoutingUrl(environment: RuntimeEnvironment, name: string): void {
   const raw = requireValue(environment, name);
   let url: URL;
   try { url = new URL(raw); } catch { throw new Error(`${name} must be a valid URL in production`); }
@@ -82,6 +78,33 @@ function requireWalkingRoutingUrl(environment: RuntimeEnvironment, name: string)
     || !host.includes('.') || /^(10\.|192\.168\.|169\.254\.|127\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host)
     || /^(fc|fd)/i.test(host);
   if (!privateAddress) throw new Error(`${name} must use HTTPS unless it points at a private-network service`);
+}
+
+function validateRegionalRoutingUrls(environment: RuntimeEnvironment, name: string): void {
+  let rules: unknown;
+  try {
+    rules = JSON.parse(environment[name] ?? '');
+  } catch {
+    throw new Error(`${name} must be a JSON array of {bbox,url} entries`);
+  }
+  if (!Array.isArray(rules) || rules.length === 0) throw new Error(`${name} must be a non-empty JSON array`);
+  for (const rule of rules) {
+    const bbox = (rule as { bbox?: unknown } | null)?.bbox;
+    const url = (rule as { url?: unknown } | null)?.url;
+    if (!Array.isArray(bbox) || bbox.length !== 4 || !bbox.every((value) => typeof value === 'number' && Number.isFinite(value))) {
+      throw new Error(`${name} entries need a numeric [minLon,minLat,maxLon,maxLat] bbox`);
+    }
+    const [minLon, minLat, maxLon, maxLat] = bbox as [number, number, number, number];
+    if (minLon < -180 || maxLon > 180 || minLat < -90 || maxLat > 90 || minLon >= maxLon || minLat >= maxLat) {
+      throw new Error(`${name} bbox must be ordered and within WGS84 bounds`);
+    }
+    if (typeof url !== 'string' || !url.trim()) throw new Error(`${name} entries need a url`);
+    try {
+      requireRegionalRoutingUrl({ ...environment, [name]: url }, name);
+    } catch (error) {
+      throw new Error(`${name}: ${error instanceof Error ? error.message : 'invalid url'}`, { cause: error });
+    }
+  }
 }
 
 /** Fail closed before listening if production could silently use dev auth or default CORS. */
@@ -123,36 +146,12 @@ export function validateRuntimeConfig(environment: RuntimeEnvironment): void {
   if ((environment.ROUTING_PRIMARY ?? 'osrm') !== 'osrm') throw new Error('ROUTING_PRIMARY=osrm is the only configured production routing provider');
   if ((environment.TRAFFIC_PROVIDER ?? 'none') !== 'none') throw new Error('TRAFFIC_PROVIDER=none is the only configured traffic provider');
   requireHttpsUrl({ ...environment, OSRM_URL: environment.OSRM_URL || environment.ROUTING_ENGINE_URL }, 'OSRM_URL');
-  if (environment.WALKING_ROUTING_URL?.trim()) requireWalkingRoutingUrl(environment, 'WALKING_ROUTING_URL');
+  if (environment.WALKING_ROUTING_URL?.trim()) requireRegionalRoutingUrl(environment, 'WALKING_ROUTING_URL');
   // A cycling graph is operated the same way as a foot graph: private network or HTTPS, never a
   // public demo router, and no default is invented when the operator leaves it unset.
-  if (environment.BIKING_ROUTING_URL?.trim()) requireWalkingRoutingUrl(environment, 'BIKING_ROUTING_URL');
-  if (environment.WALKING_ROUTING_URLS?.trim()) {
-    let rules: unknown;
-    try {
-      rules = JSON.parse(environment.WALKING_ROUTING_URLS);
-    } catch {
-      throw new Error('WALKING_ROUTING_URLS must be a JSON array of {bbox,url} entries');
-    }
-    if (!Array.isArray(rules) || rules.length === 0) throw new Error('WALKING_ROUTING_URLS must be a non-empty JSON array');
-    for (const rule of rules) {
-      const bbox = (rule as { bbox?: unknown } | null)?.bbox;
-      const url = (rule as { url?: unknown } | null)?.url;
-      if (!Array.isArray(bbox) || bbox.length !== 4 || !bbox.every((value) => typeof value === 'number' && Number.isFinite(value))) {
-        throw new Error('WALKING_ROUTING_URLS entries need a numeric [minLon,minLat,maxLon,maxLat] bbox');
-      }
-      const [minLon, minLat, maxLon, maxLat] = bbox as [number, number, number, number];
-      if (minLon < -180 || maxLon > 180 || minLat < -90 || maxLat > 90 || minLon >= maxLon || minLat >= maxLat) {
-        throw new Error('WALKING_ROUTING_URLS bbox must be ordered and within WGS84 bounds');
-      }
-      if (typeof url !== 'string' || !url.trim()) throw new Error('WALKING_ROUTING_URLS entries need a url');
-      try {
-        requireWalkingRoutingUrl({ ...environment, WALKING_ROUTING_URL: url }, 'WALKING_ROUTING_URL');
-      } catch (error) {
-        throw new Error(`WALKING_ROUTING_URLS: ${error instanceof Error ? error.message : 'invalid url'}`, { cause: error });
-      }
-    }
-  }
+  if (environment.BIKING_ROUTING_URL?.trim()) requireRegionalRoutingUrl(environment, 'BIKING_ROUTING_URL');
+  if (environment.WALKING_ROUTING_URLS?.trim()) validateRegionalRoutingUrls(environment, 'WALKING_ROUTING_URLS');
+  if (environment.BIKING_ROUTING_URLS?.trim()) validateRegionalRoutingUrls(environment, 'BIKING_ROUTING_URLS');
   requireHttpsUrl(environment, 'GEOCODING_ENGINE_URL');
   requireHttpsUrl(environment, 'GEOCODING_REVERSE_URL');
   validateProductionGeocoder(environment);
