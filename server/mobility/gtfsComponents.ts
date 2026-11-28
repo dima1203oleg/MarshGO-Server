@@ -3,7 +3,7 @@ import { strFromU8, unzipSync } from 'fflate';
 import { fetchBinary, fetchJson } from './safeFetch';
 
 const GTFS_FILES = new Set(['agency', 'stops', 'routes', 'trips', 'stop_times', 'calendar', 'calendar_dates', 'shapes']);
-const REQUIRED_FILES = ['agency', 'stops', 'routes', 'trips', 'stop_times', 'calendar'];
+const REQUIRED_FILES = ['agency', 'stops', 'routes', 'trips', 'stop_times'];
 const ZIP_FILE_PATTERN = /(^|\/)(agency|routes|stops|trips|stop_times|calendar|calendar_dates|shapes|transfers|pathways|levels|fare_attributes|fare_rules|fare_media|fare_products|fare_leg_rules|fare_leg_join_rules|fare_transfer_rules|rider_categories|timeframes|networks|route_networks|areas|stop_areas)\.txt$/;
 const MAX_TOTAL_BYTES = 60 * 1024 * 1024;
 
@@ -175,6 +175,7 @@ export async function fetchGtfsFiles(feedUrl: string, maxBytes = MAX_TOTAL_BYTES
     }
   }
   const missing = REQUIRED_FILES.filter((name) => !resources.has(name));
+  if (!resources.has('calendar') && !resources.has('calendar_dates')) missing.push('calendar.txt|calendar_dates.txt');
   if (missing.length) throw new Error(`Open data GTFS package is missing required tables: ${missing.join(', ')}`);
 
   const files: Record<string, Uint8Array> = {};

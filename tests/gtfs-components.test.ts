@@ -1,6 +1,32 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
-import { dataGovGtfsPackageIds, isDataGovGtfsComponentsUrl, isMatchingDataGovPackageMetadata, isSupportedComponentFormat, normalizeComponentCsv } from '../server/mobility/gtfsComponents';
+import dns from 'node:dns/promises';
+import { test, type TestContext } from 'node:test';
+import { dataGovGtfsPackageIds, fetchGtfsFiles, isDataGovGtfsComponentsUrl, isMatchingDataGovPackageMetadata, isSupportedComponentFormat, normalizeComponentCsv } from '../server/mobility/gtfsComponents';
+
+const packageId = 'ea47d118-9085-4695-9202-1839acd7e0c5';
+const packageUrl = `https://data.gov.ua/api/3/action/package_show?id=${packageId}`;
+const componentTables = {
+  agency: 'agency_id,agency_name,agency_url,agency_timezone\na,Test,https://example.test,Europe/Kyiv\n',
+  stops: 'stop_id,stop_name,stop_lat,stop_lon\no,Origin,49.84,24.02\nd,Destination,49.85,24.03\n',
+  routes: 'route_id,agency_id,route_short_name,route_long_name,route_type\nr,a,7,Test bus,3\n',
+  trips: 'route_id,service_id,trip_id\nr,w,t\n',
+  stop_times: 'trip_id,arrival_time,departure_time,stop_id,stop_sequence\nt,08:00:00,08:00:00,o,1\nt,08:40:00,08:40:00,d,2\n',
+};
+
+function stubComponentPackage(t: TestContext, tables: Record<string, string>) {
+  t.mock.method(dns, 'lookup', (async () => [{ address: '93.184.216.34', family: 4 }]) as unknown as typeof dns.lookup);
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    if (url.pathname === '/api/3/action/package_show') {
+      return Response.json({ success: true, result: { id: packageId, resources: Object.keys(tables).map((name) => ({
+        name, format: 'CSV', url: `https://data.gov.ua/resource/${name}.csv`,
+      })) } });
+    }
+    const name = url.pathname.split('/').pop()?.replace(/\.csv$/, '') ?? '';
+    assert.ok(tables[name], `Unexpected fixture resource: ${url}`);
+    return new Response(tables[name]);
+  });
+}
 
 test('data.gov.ua component importer only accepts its explicit public package_show endpoint', () => {
   assert.equal(isDataGovGtfsComponentsUrl('https://data.gov.ua/api/3/action/package_show?id=ea47d118-9085-4695-9202-1839acd7e0c5'), true);
@@ -44,4 +70,19 @@ test('legacy data.gov.ua page UUID accepts only its exact CKAN package-name alia
   assert.equal(isMatchingDataGovPackageMetadata(metadata, 'ea47d118-9085-4695-9202-1839acd7e0c5'), true);
   assert.equal(isMatchingDataGovPackageMetadata(metadata, 'a-different-dataset'), false);
   assert.equal(isMatchingDataGovPackageMetadata({ ...metadata, success: false }, 'ea47d118-9085-4695-9202-1839acd7e0c5'), false);
+});
+
+test('component importer accepts calendar_dates without calendar', async (t) => {
+  stubComponentPackage(t, {
+    ...componentTables,
+    calendar_dates: 'service_id,date,exception_type\nw,20261128,1\n',
+  });
+  const files = await fetchGtfsFiles(packageUrl);
+  assert.equal(files['calendar.txt'], undefined);
+  assert.equal(new TextDecoder().decode(files['calendar_dates.txt']), 'service_id,date,exception_type\nw,20261128,1\n');
+});
+
+test('component importer still rejects packages without either calendar table', async (t) => {
+  stubComponentPackage(t, componentTables);
+  await assert.rejects(fetchGtfsFiles(packageUrl), /missing required tables: calendar\.txt\|calendar_dates\.txt/);
 });
