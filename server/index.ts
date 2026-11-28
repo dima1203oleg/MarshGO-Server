@@ -1011,7 +1011,7 @@ app.get('/api/v1/transport/vehicles', requireAuth, asyncHandler(async (req, res)
   const indexes = await Promise.all(gtfsRows.map(async (row) => ({ row, layer: 'route_index', ...(await layerFetch(cachedGtfsRouteTypes(row.id, row.feed_url, row.source_version), layerContext(row, 'route_index'))) })));
   const names = mergeRouteTypeEntries(indexes.flatMap((item) => item.ok ? [item.value] : []));
   const geoJsonNetworks = await Promise.all(geoJsonRows.map(async (row) => ({ row, layer: 'route_index', ...(await layerFetch(cachedGeoJsonNetwork(row.id, row.feed_url, geoJsonMode(row.name)!, row.source_version), layerContext(row, 'route_index'))) })));
-  for (const network of geoJsonNetworks.flatMap((item) => item.ok ? [item.value] : [])) for (const route of network.routes) names.set(route.id.split('|')[0], { name: route.name, type: route.type });
+  for (const network of geoJsonNetworks.flatMap((item) => item.ok ? [item.value] : [])) for (const route of network.routes) names.set(route.routeId, { name: route.name, type: route.type });
   const settled = await Promise.all(realtime.map(async (row) => ({ row, layer: 'positions', ...(await layerFetch(cachedVehicles(row.id, row.source_type, row.feed_url, names, row.country), layerContext(row, 'positions'))) })));
   const received = settled.flatMap((item) => item.ok ? item.value : []);
   const { vehicles, stale, unclassified } = selectFreshVehicles(received, box, types);

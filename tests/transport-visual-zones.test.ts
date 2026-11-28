@@ -116,8 +116,8 @@ function networkFeed(): TransportNetwork {
     bbox: [24, 49.8, 24.06, 49.9],
     stops: Object.entries(stopCoordinates).map(([id, [lon, lat]]) => ({ id, name: id, lon, lat, types: ['tram'], routes: [routeId] })),
     routes: [
-      { id: `${routeId}|0`, name: '3', type: 'tram', direction: 'Захід → Схід', directionId: '0', geometrySource: 'gtfs_shape', stopCount: 5, coordinates: line },
-      { id: `${routeId}|1`, name: '3', type: 'tram', direction: 'Схід → Захід', directionId: '1', geometrySource: 'gtfs_shape', stopCount: 5, coordinates: [...line].reverse() },
+      { id: `${routeId}|0`, routeId, name: '3', type: 'tram', direction: 'Захід → Схід', directionId: '0', geometrySource: 'gtfs_shape', stopCount: 5, coordinates: line },
+      { id: `${routeId}|1`, routeId, name: '3', type: 'tram', direction: 'Схід → Захід', directionId: '1', geometrySource: 'gtfs_shape', stopCount: 5, coordinates: [...line].reverse() },
     ],
   };
 }
