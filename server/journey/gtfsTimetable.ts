@@ -2081,16 +2081,17 @@ export function visitTripInstanceLegs(
         isQueryDestination, isLongPair && !isQueryDestination
           && options.retainLongTransferPair?.(from.stopId, to.stopId) === true)) {
         const omittedArrivalAt = toEvent.scheduledArrivalAt;
-        if (toEvent.canAlight && to.arrivalSeconds >= from.departureSeconds
-          && omittedArrivalAt && omittedArrivalAt >= departureAt && omittedArrivalAt <= options.journeyEnd
+        if (toEvent.canAlight && to.arrivalSeconds > from.departureSeconds
+          && toEvent.arrivalAt && toEvent.arrivalAt > departureAt
+          && omittedArrivalAt && omittedArrivalAt > departureAt && omittedArrivalAt <= options.journeyEnd
           && omittedArrivalAt.getTime() - departureAt.getTime() <= 12 * 60 * 60_000) {
           onOmittedBeyondWindow?.();
         }
         continue;
       }
-      if (!toEvent.canAlight || to.arrivalSeconds < from.departureSeconds
+      if (!toEvent.canAlight || to.arrivalSeconds <= from.departureSeconds
         || !toEvent.scheduledArrivalAt || !toEvent.arrivalAt
-        || toEvent.arrivalAt < departureAt || toEvent.arrivalAt > options.journeyEnd
+        || toEvent.arrivalAt <= departureAt || toEvent.arrivalAt > options.journeyEnd
         || (toEvent.arrivalAt.getTime() - departureAt.getTime() > MAX_INTERCHANGE_RIDE_SECONDS * 1000
           && !isQueryDestination)
         || !options.canBelongToDirectOnlyJourney(from.stopId, to.stopId)) continue;
@@ -2131,16 +2132,17 @@ export function* materializeTripInstanceLegs(
         isQueryDestination, isLongPair && !isQueryDestination
           && options.retainLongTransferPair?.(from.stopId, to.stopId) === true)) {
         const omittedArrivalAt = toEvent.scheduledArrivalAt;
-        if (toEvent.canAlight && to.arrivalSeconds >= from.departureSeconds
-          && omittedArrivalAt && omittedArrivalAt >= departureAt && omittedArrivalAt <= options.journeyEnd
+        if (toEvent.canAlight && to.arrivalSeconds > from.departureSeconds
+          && toEvent.arrivalAt && toEvent.arrivalAt > departureAt
+          && omittedArrivalAt && omittedArrivalAt > departureAt && omittedArrivalAt <= options.journeyEnd
           && omittedArrivalAt.getTime() - departureAt.getTime() <= 12 * 60 * 60_000) {
           yield { kind: 'omitted-beyond-window' };
         }
         continue;
       }
-      if (!toEvent.canAlight || to.arrivalSeconds < from.departureSeconds
+      if (!toEvent.canAlight || to.arrivalSeconds <= from.departureSeconds
         || !toEvent.scheduledArrivalAt || !toEvent.arrivalAt
-        || toEvent.arrivalAt < departureAt || toEvent.arrivalAt > options.journeyEnd
+        || toEvent.arrivalAt <= departureAt || toEvent.arrivalAt > options.journeyEnd
         || (toEvent.arrivalAt.getTime() - departureAt.getTime() > MAX_INTERCHANGE_RIDE_SECONDS * 1000
           && !isQueryDestination)
         || !options.canBelongToDirectOnlyJourney(from.stopId, to.stopId)) continue;
@@ -2477,9 +2479,9 @@ export function findDirectGtfsJourneys(feed: GtfsTimetableFeed, input: SearchInp
         for (let toIndex = fromIndex + 1; toIndex < stops.length; toIndex++) {
           const to = stops[toIndex];
           const destinationMatch = destinationById.get(to.stopId);
-          if (!destinationMatch || to.dropOffType !== 0 || to.arrivalSeconds < from.departureSeconds) continue;
+          if (!destinationMatch || to.dropOffType !== 0 || to.arrivalSeconds <= from.departureSeconds) continue;
           const arrivalAt = serviceTimeToUtc(serviceDate, to.arrivalSeconds);
-          if (!arrivalAt || arrivalAt < departureAt) continue;
+          if (!arrivalAt || arrivalAt <= departureAt) continue;
           const coordinates = to.sourceStopCoordinates ?? [destinationMatch.stop.lon, destinationMatch.stop.lat] as [number, number];
           const distance = distanceMeters(input.destination, coordinates);
           if (!selectedDestination || distance < selectedDestination.distance
@@ -3003,13 +3005,14 @@ function findGtfsItinerariesAtWalkingReachWithStats(
     const segmentsByRoute = new Map<string, RetainedGtfsTrip[]>();
     const retainedSegmentCountByRoute = new Map<string, number>();
     const overflowSegmentsByRoute = new Map<string, BoundedBestK<RetainedGtfsSegment>>();
-    const candidateStopCountByRoute = new Map<string, number>();
+    const candidateStopCallCountByRoute = new Map<string, number>();
     const tripGroupsOfferedByRetentionTier = debugEnabled ? [0, 0, 0, 0, 0] : undefined;
     const tripSegmentsOfferedByRetentionTier = debugEnabled ? [0, 0, 0, 0, 0] : undefined;
     let tripInstanceSegmentCandidatesGenerated = 0;
     let tripInstanceSegmentCandidatesRetained = 0;
     for (const [stopId, routeIds] of routesByStop) {
       if (!interchangeStopIds.has(stopId)) continue;
+      const stopEntries = feed.stopTimesByStop.get(stopId) ?? [];
       for (const routeId of routeIds) {
         const route = feed.routes.get(routeId);
         if (!route || (input.allowedModes && !input.allowedModes.includes(route.mode))) continue;
@@ -3019,7 +3022,10 @@ function findGtfsItinerariesAtWalkingReachWithStats(
         const eligibleStops = intercitySearch && providerCity !== undefined && providerCity !== 'Україна'
           ? localCityCatchmentStops : nationalEligibleStops;
         if (!eligibleStops.has(stopId)) continue;
-        candidateStopCountByRoute.set(routeId, (candidateStopCountByRoute.get(routeId) ?? 0) + 1);
+        // Repeated calls at one loop stop are distinct graph endpoints.
+        const stopCallCount = stopEntries.reduce((count, entry) =>
+          count + (feed.trips.get(entry.tripId)?.routeId === routeId ? 1 : 0), 0);
+        candidateStopCallCountByRoute.set(routeId, (candidateStopCallCountByRoute.get(routeId) ?? 0) + stopCallCount);
       }
     }
     // Weight route budgets by eligible service volume and stop-pair opportunity.
@@ -3125,7 +3131,7 @@ function findGtfsItinerariesAtWalkingReachWithStats(
     let demandTripsWithEligibleStops = 0;
     let demandTripInstancesBuilt = 0;
     for (const [tripId, trip] of feed.trips) {
-      const candidateStops = candidateStopCountByRoute.get(trip.routeId) ?? 0;
+      const candidateStops = candidateStopCallCountByRoute.get(trip.routeId) ?? 0;
       if (candidateStops < 2) continue;
       const stops = feed.stopTimes.get(tripId);
       if (!stops || stops.length < 2) continue;
@@ -3162,9 +3168,9 @@ function findGtfsItinerariesAtWalkingReachWithStats(
             const to = toEvent.stopTime;
             if (shouldOmitGtfsStopPairBeyondLocalWindow(maximumTransfers, fromCursor, toCursor,
               destinationStopIds.has(to.stopId), isQueryFrontierTransfer(from.stopId, to.stopId))) continue;
-            if (!toEvent.canAlight || to.arrivalSeconds < from.departureSeconds) continue;
+            if (!toEvent.canAlight || to.arrivalSeconds <= from.departureSeconds) continue;
             const arrivalAt = toEvent.arrivalAt;
-            if (!arrivalAt || arrivalAt < departureAt || arrivalAt > journeyEnd
+            if (!arrivalAt || arrivalAt <= departureAt || arrivalAt > journeyEnd
               || (arrivalAt.getTime() - departureAt.getTime() > MAX_INTERCHANGE_RIDE_SECONDS * 1000
                 && !destinationStopIds.has(to.stopId))) continue;
             if (!canBelongToDirectOnlyJourney(from.stopId, to.stopId)) continue;
@@ -4215,7 +4221,7 @@ function findGtfsItinerariesAtWalkingReachWithStats(
     sampleReplacement: 0,
   } : undefined;
   const addPath = (path: GtfsDirectJourney[], expectedLegCount: number) => {
-    if (path.length !== expectedLegCount) return;
+    if (path.length !== expectedLegCount || path.some((segment) => segment.arrivalAt <= segment.departureAt)) return;
     const first = path[0];
     const last = path.at(-1)!;
     const accessMeters = first.distanceToOriginStopMeters;

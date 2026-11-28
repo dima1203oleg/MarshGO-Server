@@ -479,6 +479,49 @@ test('finds a scheduled direct bus, preserves route/stops, and converts agency l
   assert.equal(journeys[0].arrivalAt.toISOString(), '2026-10-12T05:40:00.000Z');
 });
 
+function repeatedStopLoopFeed(arrivalSeconds: number) {
+  const timetable = feed({ withIntermediate: true });
+  timetable.stopTimes.set('t1', [
+    { stopId: 'origin', sequence: 1, arrivalSeconds: 8 * 3600, departureSeconds: 8 * 3600, pickupType: 0, dropOffType: 0 },
+    { stopId: 'middle', sequence: 2, arrivalSeconds: 8 * 3600 + 20 * 60, departureSeconds: 8 * 3600 + 20 * 60, pickupType: 0, dropOffType: 0 },
+    { stopId: 'origin', sequence: 3, arrivalSeconds, departureSeconds: arrivalSeconds, pickupType: 0, dropOffType: 0 },
+  ]);
+  timetable.stopTimesByStop = new Map([
+    ['origin', [{ tripId: 't1', index: 0 }, { tripId: 't1', index: 2 }]],
+    ['middle', [{ tripId: 't1', index: 1 }]],
+  ]);
+  return timetable;
+}
+
+const repeatedStopLoopRequest = () => ({
+  ...request('2026-10-12T04:55:00Z', '2026-10-12T06:00:00Z'),
+  origin: [24.0201, 49.8401] as [number, number], destination: [24.0202, 49.8402] as [number, number],
+  maximumStopDistanceMeters: 100,
+  maximumTransfers: 0,
+});
+
+test('rejects a zero-duration repeated-stop segment in direct and graph searches', () => {
+  const timetable = repeatedStopLoopFeed(8 * 3600);
+  const query = repeatedStopLoopRequest();
+  const direct = findDirectGtfsJourneys(timetable, query);
+  const graph = findGtfsItinerariesWithStats(timetable, query).itineraries;
+  assert.deepEqual({ direct: direct.length, graph: graph.length }, { direct: 0, graph: 0 });
+});
+
+test('retains a positive-duration loop between repeated calls at the same stop', () => {
+  const timetable = repeatedStopLoopFeed(8 * 3600 + 40 * 60);
+  const query = repeatedStopLoopRequest();
+  const direct = findDirectGtfsJourneys(timetable, query);
+  assert.equal(direct.length, 1);
+  assert.equal(direct[0].originStop.id, direct[0].destinationStop.id);
+  assert.equal(direct[0].arrivalAt.getTime() - direct[0].departureAt.getTime(), 40 * 60_000);
+  const graph = findGtfsItinerariesWithStats(timetable, query).itineraries;
+  assert.ok(graph.length > 0);
+  assert.ok(graph.every((journey) => journey.segments.length === 1
+    && journey.segments[0].originStop.id === journey.segments[0].destinationStop.id
+    && journey.segments[0].arrivalAt.getTime() - journey.segments[0].departureAt.getTime() === 40 * 60_000));
+});
+
 test('eligible trip-instance events preserve scheduled stop order, UTC conversion, and pickup/drop-off semantics', () => {
   const scheduled = feed({ withIntermediate: true });
   const scheduledEvents = eligibleTripInstanceStopEvents(scheduled, 't1', '20261012', [0, 1, 2]);
