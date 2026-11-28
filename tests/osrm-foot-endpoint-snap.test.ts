@@ -10,9 +10,10 @@ describe('OSRM foot endpoint snapping', () => {
     if (server?.listening) await new Promise<void>((resolve, reject) => server?.close((error) => error ? reject(error) : resolve()));
   });
 
-  async function listen(responseBody: unknown): Promise<string> {
+  async function listen(responseBody: unknown, onRequest?: (url: string) => void): Promise<string> {
     if (server?.listening) await new Promise<void>((resolve, reject) => server?.close((error) => error ? reject(error) : resolve()));
-    server = createServer((_request, response) => {
+    server = createServer((request, response) => {
+      onRequest?.(request.url ?? '');
       response.writeHead(200, { 'content-type': 'application/json' });
       response.end(JSON.stringify(responseBody));
     });
@@ -51,5 +52,37 @@ describe('OSRM foot endpoint snapping', () => {
 
     const route = await fetchOsrmRoute([from, to], endpoint);
     assert.equal(route.distanceMeters, 10_000);
+  });
+
+  it('rejects OSRM base URLs outside HTTP(S)', async () => {
+    for (const endpoint of ['file:///tmp/osrm', 'ftp://127.0.0.1/route/v1/driving', 'data:application/json,{}']) {
+      await assert.rejects(
+        fetchOsrmRoute([from, to], endpoint),
+        (error: unknown) => error instanceof RoutingUnavailableError && /Routing endpoint is invalid/.test(error.message),
+      );
+    }
+  });
+
+  it('rejects credentials embedded in an OSRM base URL', async () => {
+    const endpoint = (await listen({ code: 'Ok', routes: [{ distance: 10_000, duration: 900,
+      geometry: { type: 'LineString', coordinates: [from, to] } }] }))
+      .replace('http://', 'http://user:password@');
+
+    await assert.rejects(
+      fetchOsrmRoute([from, to], endpoint),
+      (error: unknown) => error instanceof RoutingUnavailableError && /Routing endpoint is invalid/.test(error.message),
+    );
+  });
+
+  it('builds an exact numeric pathname below the configured route prefix', async () => {
+    const requested: string[] = [];
+    const endpoint = await listen({ code: 'Ok', routes: [{ distance: 900, duration: 720,
+      geometry: { type: 'LineString', coordinates: [from, to] } }] }, (url) => requested.push(url));
+
+    await fetchOsrmRoute([from, to], endpoint);
+
+    assert.deepEqual(requested, [
+      '/route/v1/foot/23.9937023,49.8399296;24.001,49.841?overview=full&geometries=geojson&steps=true',
+    ]);
   });
 });
